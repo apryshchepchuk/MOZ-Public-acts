@@ -1,0 +1,59 @@
+name: MOZ Consultations
+on:
+  workflow_dispatch:
+    inputs:
+      date_from:
+        description: 'Від YYYY-MM-DD'
+        type: string
+        default: '2026-11-30'
+      date_to:
+        description: 'До YYYY-MM-DD включно'
+        type: string
+        default: '2026-12-14'
+      pdf_mode:
+        type: choice
+        description: 'sample — реімбурсація 08.12.2026, all — усі проєкти, none — план'
+        options: [sample, all, none]
+        default: sample
+      use_gemini:
+        description: 'Надіслати відібрані PDF у Gemini'
+        type: boolean
+        default: true
+      max_calls:
+        description: 'Ліміт запитів Gemini за запуск (1–30)'
+        type: number
+        default: 1
+      max_pages:
+        description: 'Сумарний ліміт сторінок за запуск (1–500)'
+        type: number
+        default: 60
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install 'requests>=2.32,<3' 'beautifulsoup4>=4.12,<5'
+          command -v pdfinfo || (sudo apt-get update && sudo apt-get install -y poppler-utils)
+      - run: python -u consultations.py
+        env:
+          DATE_FROM: ${{ inputs.date_from }}
+          DATE_TO: ${{ inputs.date_to }}
+          PDF_MODE: ${{ inputs.pdf_mode }}
+          USE_GEMINI: ${{ inputs.use_gemini }}
+          MAX_CALLS: ${{ inputs.max_calls }}
+          MAX_PAGES: ${{ inputs.max_pages }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: moz-consultations
+          path: output/
+          retention-days: 14
+          if-no-files-found: warn
