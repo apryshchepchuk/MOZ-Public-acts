@@ -102,6 +102,10 @@ def read_card(r):
                 a.replace_with(contact)
         except (ValueError, IndexError):
             pass
+    for a in b.select('a[href^="mailto:"]'):
+        addresses = unquote(a["href"][7:].split("?")[0])
+        if addresses not in a.get_text():
+            a.append(" " + addresses)
     blocks = [clean(x.get_text(" ", strip=True)) for x in b.select("p,li")]
     text = clean(b.get_text(" ", strip=True))
     if len(text) < 80:
@@ -118,9 +122,45 @@ def read_card(r):
         x
         for x in blocks
         if re.search(r"(?:зауважен|пропозиц|термін обговор|строк обговор)", x, re.I)
-        and re.search(r"протягом|упродовж|днів|дн[ія]|до\s+\d|місяц|надсилати", x, re.I)
+        and re.search(
+            r"протягом|упродовж|днів|дн[ія]|до\s+\d|місяц|надсилати|направляти|приймаються|з\s+\d",
+            x,
+            re.I,
+        )
     ]
-    emails = list(dict.fromkeys(re.findall(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", text)))
+    # Використовуємо лише фрагменти про подання пропозицій, включно із сусідніми абзацами.
+    evidence = []
+    for m in re.finditer(r"зауважен|пропозиці|контактна особа", text, re.I):
+        section = text[m.start() : m.start() + 1100]
+        if not re.search(
+            r"прийма|надсил|направ|пода|адрес|контактна особа|протягом",
+            section[:350],
+            re.I,
+        ):
+            continue
+        evidence.append(
+            re.split(
+                r"(?:Пресслужба|Для ЗМІ|Додатки:|Прес-служба|Для медіа)",
+                section,
+                flags=re.I,
+            )[0]
+        )
+    context = " ".join(evidence)
+    emails = list(
+        dict.fromkeys(
+            x.lower() for x in re.findall(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", context)
+        )
+    )[:5]
+    phones = list(
+        dict.fromkeys(
+            re.findall(
+                r"(?:телефон|тел\.?|телефон для довідок)\s*[:–-]?\s*((?:\+?38\s*)?\(?0\d{2}\)?[ -]?\d{3}[ -]?\d{2}[ -]?\d{2})",
+                context,
+                re.I,
+            )
+        )
+    )
+    r.update(phones=phones, submission_evidence=list(dict.fromkeys(evidence)))
     r.update(
         text=text,
         terms=terms,
@@ -228,7 +268,11 @@ def payload(selected):
                 },
             ]
         )
-    parts.append({"text": "Стисло й нейтрально виклади зміст пропозицій за доданими PDF без власних рекомендацій."})
+    parts.append(
+        {
+            "text": "Стисло й нейтрально виклади зміст пропозицій за доданими PDF без власних рекомендацій."
+        }
+    )
     return {
         "systemInstruction": {"parts": [{"text": PROMPT}]},
         "contents": [{"role": "user", "parts": parts}],
@@ -254,6 +298,8 @@ def analyze(r, selected, live, budget):
     if budget["calls"] >= budget["limit"]:
         r["blocked"] = "Ліміт запитів вичерпано"
         return
+    if budget["calls"]:
+        time.sleep(4)
     request = payload(selected)
     budget["remaining"] -= pages
     budget["calls"] += 1
@@ -311,162 +357,515 @@ def download(r, selected):
             f["error"] = str(ex)
 
 
-def link(u, t):
-    return '<a href="' + esc(quote(u, safe=":/%=&?#+")) + '">' + esc(t) + "</a>"
+import calendar, smtplib, ssl
+from email.message import EmailMessage
+from email.utils import formatdate, formataddr
+
+STATE = Path("data/moz_consultations.json")
+TODAY = datetime.now(ZoneInfo("Europe/Kyiv")).date()
+TITLE = "Моніторинг проєктів НПА МОЗ"
+PHARMA = r"лікарськ\w*\s+засоб|фармац|апте[кч]|реімбурсац|рецепт|клінічн\w+\s+(?:випробуван|досліджен)|медичн\w+\s+вироб|фармако|імунобіологіч|косметичн|програм\w* (?:медичних|державних) гарантій|належн\w+ виробнич\w+ практик|\b(?:gmp|gdp|gcp|ectd)\b"
 
 
-def render(rows, start, end):
-    s = [
-        """<!doctype html><html lang="uk"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Громадське обговорення МОЗ</title>
- <style>body{margin:0 auto;padding:24px;max-width:1240px;font:15px/1.5 Arial;color:#203649}h1{border-top:5px solid #efcf32;padding-top:14px;font-size:24px}table{width:100%;border-collapse:collapse}td,th{text-align:left;vertical-align:top;border:1px solid #d2dce3;padding:13px}th{background:#eef3f5}td:first-child{white-space:nowrap;color:#13725c}a{color:#124f81}summary{cursor:pointer;color:#185d80;margin-top:10px}details{overflow-wrap:anywhere}small{color:#735222}@media(max-width:750px){td,tr{display:block}tr{margin-bottom:20px}th{display:none}}</style>
- <h1>Громадське обговорення проєктів НПА · МОЗ</h1>"""
-    ]
-    projects = [r for r in rows if r["kind"] == "project"]
-    s.append(
-        f"<p>{start:%d.%m.%Y} — {end:%d.%m.%Y} · Публікацій у каталозі {len(rows)} · Проєктів {len(projects)}</p><table><tr><th>Оприлюднено</th><th>Проєкт і документи</th><th>AI Summary · Gemini</th><th>Подання пропозицій за повідомленням МОЗ</th></tr>"
+def sha(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+def fmt(d):
+    return d.strftime("%d.%m.%Y")
+
+
+def period(today, a="", b=""):
+    end = today - timedelta(days=today.weekday() + 1)
+    if a or b:
+        if not (a and b):
+            raise ValueError("Вкажіть обидві дати або залиште обидві порожніми")
+        start, end = date.fromisoformat(a), date.fromisoformat(b)
+    else:
+        start = end - timedelta(days=6)
+    if start > end or end > today:
+        raise ValueError("Некоректний діапазон дат")
+    return start, end
+
+
+def ua_date(value, base):
+    parts = re.split(r"[.\s/]+", value.strip())
+    d = int(parts[0])
+    m = int(parts[1]) if parts[1].isdigit() else months.index(parts[1]) + 1
+    year = (
+        int(parts[2])
+        if len(parts) > 2
+        else base.year + int(m < base.month and base.month >= 11 and m <= 2)
     )
-    for r in projects:
-        s.append(
-            "<tr><td>"
-            + date.fromisoformat(r["date"]).strftime("%d.%m.%Y")
-            + '</td><td style="width:28%"><b>'
-            + link(r["url"], r["title"])
-            + "</b>"
+    return date(year, m, d)
+
+
+def deadline(row):
+    pub = date.fromisoformat(row["date"])
+    text = clean(" ".join(row.get("terms", []))).lower()
+    pattern = (
+        r"\d{1,2}(?:[./]\d{1,2}[./]\d{4}|\s+(?:" + "|".join(months) + r")(?:\s+\d{4})?)"
+    )
+    text = re.sub(
+        r"\b((?:із|з)\s+\d{1,2}[./]\d{1,2}[./]\d{4})\s*(?:р\.?)?\s*[-–—]\s*(?=\d)",
+        r"\1 до ",
+        text,
+    )
+    explicit = re.findall(r"\b(?:до|по)\s+(" + pattern + r")", text)
+    if explicit:
+        if len(set(explicit)) > 1:
+            return None, "Кілька строків у повідомленні", False
+        dt = ua_date(explicit[0], pub)
+        return dt, "До " + explicit[0], str(dt.year) not in explicit[0]
+    if "робоч" in text:
+        return None, "Строк у робочих днях", False
+    durations = re.findall(
+        r"\b(\d{1,3}|одного|один)(?:-ти)?\s+(?:календарних\s+)?(днів|дні|день|місяця|місяці|місяць|місяців)\b",
+        text,
+    )
+    if len(set(durations)) != 1:
+        return None, "Строк див. у повідомленні", False
+    value, unit = durations[0]
+    n = int(value) if value.isdigit() else 1
+    phrase = (
+        "1 місяць"
+        if value in ("одного", "один") and unit.startswith("місяц")
+        else value + " " + unit
+    )
+    anchor = re.search(r"(?:починаючи\s+з|[із]+)\s+(" + pattern + r")", text)
+    if anchor:
+        start = ua_date(anchor[1], pub)
+        phrase += " від " + anchor[1]
+    elif re.search("оприлюднен|публікаці|опублікуван", text):
+        start = pub
+        phrase += " від оприлюднення"
+    else:
+        return None, phrase + " · уточніть початок", False
+    if unit.startswith("місяц"):
+        year, m = divmod(start.year * 12 + start.month - 1 + n, 12)
+        dt = date(year, m + 1, min(start.day, calendar.monthrange(year, m + 1)[1]))
+    else:
+        dt = start + timedelta(days=n - int(bool(anchor and "починаючи" in anchor[0])))
+    return dt, phrase, True
+
+
+def normalize(r):
+    r["id"] = sha(r["url"])
+    title = re.sub(
+        r"^.*?\bпро[еє]кт(?:у|а)?\s+(?:про[еє]кт(?:у|а)?\s+)?",
+        "Проєкт ",
+        r["title"],
+        count=1,
+        flags=re.I,
+    )
+    r["name"] = title
+    body = r.get("text", "")
+    terms = " ".join(r.get("terms", []))
+    contact = re.search(r"контактна особа\s*[:–—-]\s*([^,;.\n]{3,100})", body, re.I)
+    department = re.search(
+        r"(?:Фармацевтичне управління|Департамент(?:ом)?\s+[^,;:.]{3,85}?)(?=\s+(?:МОЗ|протягом)|[,;:.])",
+        terms,
+        re.I,
+    )
+    r["contact"] = (
+        contact[1].strip() if contact else (department[0].strip() if department else "")
+    )
+    channels = []
+    if re.search("письмов", terms, re.I):
+        channels.append("письмово")
+    if re.search("електронн.*(?:форм|вигляд|пошт)", terms, re.I):
+        channels.append("електронно")
+    form = " або ".join(channels)
+    if "порівняльної таблиці" in terms.lower():
+        form += ", у формі порівняльної таблиці"
+    r["form"] = form.strip(", ")
+    try:
+        dt, desc, estimate = deadline(r)
+    except (ValueError, IndexError, OverflowError):
+        dt, desc, estimate = None, "Уточніть у повідомленні", False
+    r.update(deadline=str(dt) if dt else None, term_label=desc, estimated=estimate)
+
+
+def link(u, t):
+    if urlsplit(u).scheme not in ("https", "http", "mailto"):
+        return esc(t)
+    return (
+        '<a style="color:#134cb2;text-decoration:underline" href="'
+        + esc(quote(u, safe=":/@%=&?#+"))
+        + '">'
+        + esc(t)
+        + "</a>"
+    )
+
+
+def due(r, today):
+    if not r["deadline"]:
+        return esc(r["term_label"])
+    dt = date.fromisoformat(r["deadline"])
+    days = (dt - today).days
+    color = (
+        "#68707a"
+        if days < 0
+        else "#a22029" if days <= 3 else "#9a5500" if days <= 10 else "#146440"
+    )
+    suffix = (
+        "дата минула" if days < 0 else "сьогодні" if days == 0 else f"ще {days} дн."
+    )
+    caption = "Орієнтовно до" if r["estimated"] else "Пропозиції до"
+    return (
+        f'<b>{caption}</b><br><strong style="color:{color}">{fmt(dt)} — {suffix}</strong>'
+        + (
+            '<br><span style="color:#59636b">' + esc(r["term_label"]) + "</span>"
+            if r["estimated"]
+            else ""
         )
-        for f in r.get("files", []):
-            s.append("<br>" + link(f["url"], f["label"]))
-        if r.get("text"):
+    )
+
+
+def render(rows, start, end, today):
+    table = "border-collapse:collapse;width:100%;table-layout:fixed;font:13px/1.45 Arial,sans-serif;color:#24272a"
+    cell = "padding:10px;border:1px solid #d9dee1;vertical-align:top;text-align:left;overflow-wrap:anywhere;word-wrap:break-word"
+    s = [
+        """<!doctype html><html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <style>@media screen and (max-width:680px){.digest thead{display:none}.digest,.digest tbody,.digest tr,.digest td{display:block!important;width:100%!important;box-sizing:border-box}.digest tr{margin-bottom:20px}.digest td{font-size:14px}.mobile{display:block!important;font-weight:bold;color:#325869;margin-bottom:6px}}</style></head>
+    <body style="margin:0;background:#fff;color:#24272a;font:13px/1.5 Arial,sans-serif"><div style="max-width:1160px;margin:0 auto;padding:16px"><div style="height:4px;background:#f1de22;font-size:1px">&nbsp;</div>""",
+        f'<h1 style="font-size:19px;margin:12px 0">{TITLE}</h1><p style="margin:4px 0">Період: <b>{fmt(start)} – {fmt(end)}</b></p><p style="margin:4px 0 16px">Нових публікацій: <b>{len(rows)}</b>.</p>',
+    ]
+    headings = [
+        "Оприлюднення і строк",
+        "Назва проєкту",
+        "AI Summary ✨",
+        "Подання пропозицій",
+    ]
+    if rows:
+        s.append(
+            f'<table class="digest" cellpadding="0" cellspacing="0" style="{table}"><thead><tr>'
+        )
+        for label, width in zip(headings, [17, 27, 36, 20]):
             s.append(
-                "<details><summary>Текст повідомлення</summary>"
-                + esc(r["text"])
-                + "</details>"
+                f'<th width="{width}%" bgcolor="#f3f5f6" style="{cell};width:{width}%">{label}</th>'
             )
-        s.append(
-            '</td><td style="width:36%;white-space:pre-line">'
-            + esc(
-                r.get("summary")
-                or r.get("error")
-                or r.get("blocked")
-                or "Без виклику Gemini"
-            )
-            + '<p style="font-size:13px;color:#126961">'
-            + esc("Відбір · " + ", ".join(r.get("selected_labels", [])))
-            + "</p></td><td>"
-            + esc(" ".join(r.get("terms", [])) or "Див. повідомлення МОЗ")
-            + "<p>"
-            + "<br>".join(link("mailto:" + a, a) for a in r.get("emails", []))
-            + "</p><small>"
-            + esc(r.get("error", r.get("warning", "")))
-            + "</small></td></tr>"
-        )
-    s.append("</table><h3>Звіти та інші публікації</h3>")
+        s.append("</tr></thead><tbody>")
     for r in rows:
-        if r["kind"] != "project":
-            s.append("<p>" + r["date"] + " · " + link(r["url"], r["title"]) + "</p>")
+        when = (
+            "<b>Оприлюднено</b><br>"
+            + fmt(date.fromisoformat(r["date"]))
+            + "<br><br>"
+            + due(r, today)
+        )
+        title = "<strong>" + esc(r["name"]) + "</strong>"
+        title += (
+            '<div style="margin:10px 0;color:#444">Публікація: МОЗ України</div>'
+            + link(r["url"], "Сторінка МОЗ")
+        )
+        links = [
+            link(f["url"], label)
+            for f in r.get("files", [])
+            if (
+                label := {"table": "Порівняльна таблиця", "act": "Проєкт акта"}.get(
+                    f.get("role")
+                )
+            )
+        ]
+        if links:
+            title += "<br>" + "<br>".join(links)
+        summ = r.get("summary", "")
+        summary = (
+            "".join(
+                '<p style="margin:0 0 10px">' + esc(p.strip()) + "</p>"
+                for p in summ.splitlines()
+                if p.strip()
+            )
+            if summ
+            else '<span style="color:#626970">'
+            + esc(r.get("blocked") or "Резюме недоступне. Див. матеріали МОЗ.")
+            + "</span>"
+        )
+        contacts = []
+        if r.get("contact"):
+            contacts.append("<b>Контакт:</b> " + esc(r["contact"]))
+        if r.get("emails"):
+            contacts.append(
+                "<b>Email:</b><br>"
+                + "<br>".join(link("mailto:" + x, x) for x in r["emails"])
+            )
+        if r.get("phones"):
+            contacts.append("<b>Телефон:</b> " + esc(", ".join(r["phones"])))
+        if r.get("form"):
+            contacts.append("<b>Форма:</b> " + esc(r["form"]))
+        contacts.append(link(r["url"], "Умови подання"))
+        s.append("<tr>")
+        for i, x in enumerate([when, title, summary, "<br><br>".join(contacts)]):
+            s.append(
+                f'<td style="{cell}"><span class="mobile" style="display:none">{headings[i]}</span>{x}</td>'
+            )
+        s.append("</tr>")
+    if rows:
+        s.append("</tbody></table>")
+    else:
+        s.append("<p>За цей період публікацій за обраними умовами не знайдено.</p>")
     s.append(
-        "<p>Період визначено за датою публікації. Строки наведено за текстом повідомлень, без розрахунку кінцевої дати. Перед поданням звірте реквізити з МОЗ.</p></html>"
+        '<p style="color:#626970;font-size:11px;margin-top:14px">Дайджест сформовано за публікаціями розділу '
+        + link(ROOT, "«Громадське обговорення» МОЗ України")
+        + ". Кількість днів визначено станом на "
+        + fmt(today)
+        + ". Орієнтовні дати розраховано за календарем без перенесення вихідних. Перед поданням пропозицій звірте строк і реквізити з офіційним повідомленням.</p></div></body></html>"
     )
     return "".join(s)
 
 
-def main():
-    end = date.fromisoformat(
-        os.getenv("DATE_TO") or str(datetime.now(ZoneInfo("Europe/Kyiv")).date())
+def deliver(rows, state, left, right, persist, out):
+    recipients = list(
+        dict.fromkeys(
+            x.strip().lower()
+            for x in re.split("[,;]", os.getenv("EMAIL_TO", ""))
+            if x.strip()
+        )
     )
-    start = date.fromisoformat(os.getenv("DATE_FROM") or str(end - timedelta(days=13)))
-    mode = os.getenv("PDF_MODE", "sample")
-    live = os.getenv("USE_GEMINI", "false").lower() == "true"
-    limit = int(os.getenv("MAX_CALLS", "1"))
-    cap = int(os.getenv("MAX_PAGES", "60"))
+    user = (os.getenv("SMTP_USERNAME") or os.getenv("SMTP_USER", "")).strip()
+    host = os.getenv("SMTP_HOST") or "smtp.gmail.com"
+    port = int(os.getenv("SMTP_PORT") or 465)
+    sender = os.getenv("EMAIL_FROM_NAME") or TITLE
+    subject = os.getenv("EMAIL_SUBJECT_PREFIX") or TITLE
+    password = os.getenv("SMTP_PASSWORD", "").strip()
     if (
-        start > end
-        or mode not in ("none", "sample", "all")
-        or not 1 <= limit <= 30
-        or not 1 <= cap <= 500
+        not recipients
+        or not password
+        or any(
+            not re.fullmatch(r"[^<>\s,;@]+@[^<>\s,;@]+", x) for x in recipients + [user]
+        )
+    ):
+        raise RuntimeError("Перевірте SMTP_USERNAME, SMTP_PASSWORD, EMAIL_TO")
+    failed = False
+    count = 0
+    for i, addr in enumerate(recipients, 1):
+        rid = sha(addr)
+        sent = state["sent"].setdefault(rid, {})
+        uncertain = {
+            uid
+            for run in state["runs"].values()
+            if run["recipient"] == rid and run["status"] == "sending"
+            for uid in run["ids"]
+        }
+        if uncertain:
+            print(
+                "::warning::Повтор непідтверджених публікацій заблоковано",
+                len(uncertain),
+            )
+        pending = [r for r in rows if r["id"] not in sent and r["id"] not in uncertain]
+        if not pending:
+            continue
+        batch = sha(rid + "|" + ",".join(sorted(r["id"] for r in pending)))
+        content = render(pending, left, right, TODAY)
+        (out / f"digest-{i}.html").write_text(content, encoding="utf-8")
+        msg = EmailMessage()
+        msg["Subject"] = f"{subject} | {fmt(left)} – {fmt(right)}"
+        msg["From"] = formataddr((sender, user))
+        msg["To"] = addr
+        msg["Date"] = formatdate(localtime=False)
+        msg["Message-ID"] = f'<consult-{batch}@{user.split("@")[-1]}>'
+        msg.set_content(
+            "\n\n".join(
+                f'{fmt(date.fromisoformat(r["date"]))} {r["title"]}\n{r["url"]}\n{r.get("summary","")}'
+                for r in pending
+            )
+        )
+        msg.add_alternative(content, subtype="html")
+        smtp = None
+        try:
+            context = ssl.create_default_context()
+            if port == 465:
+                smtp = smtplib.SMTP_SSL(host, port, context=context, timeout=45)
+            else:
+                smtp = smtplib.SMTP(host, port, timeout=45)
+                smtp.starttls(context=context)
+            smtp.login(user, password)
+            run = state["runs"][batch] = dict(
+                recipient=rid,
+                status="sending",
+                started=datetime.now(ZoneInfo("Europe/Kyiv")).isoformat(),
+                ids=[r["id"] for r in pending],
+                period=[str(left), str(right)],
+            )
+            persist()
+            try:
+                smtp.send_message(msg)
+            except (
+                smtplib.SMTPRecipientsRefused,
+                smtplib.SMTPSenderRefused,
+                smtplib.SMTPDataError,
+            ):
+                run["status"] = "rejected"
+                persist()
+                raise
+            count += 1
+            run.update(
+                status="sent",
+                finished=datetime.now(ZoneInfo("Europe/Kyiv")).isoformat(),
+            )
+            for r in pending:
+                sent[r["id"]] = batch
+            state["last_successful_digest"] = datetime.now(
+                ZoneInfo("Europe/Kyiv")
+            ).isoformat()
+            persist()
+        except (OSError, smtplib.SMTPException) as exc:
+            failed = True
+            print("::error::SMTP", i, type(exc).__name__)
+        finally:
+            if smtp:
+                smtp.close()
+    if failed:
+        raise RuntimeError("Не всі відправлення підтверджені")
+
+    print("Листів прийнято SMTP", count)
+
+
+def persist(state):
+    STATE.parent.mkdir(exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    tmp.replace(STATE)
+    if os.getenv("GITHUB_ACTIONS") == "true":
+
+        def git(*args):
+            subprocess.run(["git", *args], check=True)
+
+        git("add", "--", str(STATE))
+        if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode:
+            git("commit", "-qm", "МОЗ • громадське обговорення")
+        git("push", "origin", "HEAD:refs/heads/" + os.environ["HISTORY_BRANCH"])
+
+
+def process(r, state, budget, live):
+    selected = plan(r)
+    if r.get("blocked"):
+        return
+    if not live:
+        r["blocked"] = "Аналіз вимкнено для цього запуску."
+        return
+    download(r, selected)
+    if any(f.get("error") or not f.get("pages") for f in selected):
+        r["blocked"] = "Неповний комплект PDF. Див. матеріали МОЗ."
+        return
+    fingerprint = sha(
+        json.dumps([MODEL, PROMPT, [(d["role"], d["sha256"]) for d in selected]])
+    )
+    cached = state["cache"].get(r["id"], {})
+    if cached.get("hash") == fingerprint and cached.get("summary"):
+        r.update(summary=cached["summary"], cached=True)
+        return
+    analyze(r, selected, live, budget)
+    if r.get("summary"):
+        state["cache"][r["id"]] = dict(
+            hash=fingerprint, summary=r["summary"], url=r["url"], date=r["date"]
+        )
+
+
+def main():
+    mode = os.getenv("MODE", "preview")
+    scope = os.getenv("SCOPE", "all")
+    live = os.getenv("USE_GEMINI", "false").lower() == "true"
+    start, end = period(
+        TODAY, os.getenv("DATE_FROM", "").strip(), os.getenv("DATE_TO", "").strip()
+    )
+    calls = int(os.getenv("MAX_CALLS", "12"))
+    cap = int(os.getenv("MAX_PAGES", "200"))
+    if (
+        mode not in ("send", "preview")
+        or scope not in ("all", "pharma")
+        or not 1 <= calls <= 50
+        or not 1 <= cap <= 1000
     ):
         raise ValueError("Перевірте параметри")
-    budget = dict(limit=limit, remaining=cap, calls=0)
+    if live and not os.getenv("GEMINI_API_KEY", "").strip():
+        raise RuntimeError("Потрібен GEMINI_API_KEY або вимкніть use_gemini")
+    if mode == "send" and not (
+        (os.getenv("SMTP_USERNAME") or os.getenv("SMTP_USER", "")).strip()
+        and all(os.getenv(k, "").strip() for k in ["SMTP_PASSWORD", "EMAIL_TO"])
+    ):
+        raise RuntimeError("Перевірте поштові секрети")
+    budget = dict(limit=calls, remaining=cap, calls=0)
+    state = (
+        json.loads(STATE.read_text(encoding="utf-8"))
+        if STATE.exists()
+        else dict(sent={}, runs={}, cache={})
+    )
+    oldcache = sha(json.dumps(state["cache"], sort_keys=True))
     OUT.mkdir(exist_ok=True)
     rows = catalog(start, end)
-    projects = [r for r in rows if r["kind"] == "project"]
-
-    def save():
-        (OUT / "manifest.json").write_text(
-            json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        usage = dict(
-            model=MODEL,
-            calls=budget["calls"],
-            pages_attempted=cap - budget["remaining"],
-            results=[
-                {
-                    "url": r["url"],
-                    "files": r["selected_labels"],
-                    "usage": r.get("usageMetadata"),
-                    "error": r.get("error"),
-                }
-                for r in projects
-                if r.get("attempted")
-            ],
-        )
-        (OUT / "usage.json").write_text(
-            json.dumps(usage, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        (OUT / "digest.html").write_text(render(rows, start, end), encoding="utf-8")
-
-    for r in projects:
+    projects = []
+    for r in rows:
+        if r["kind"] != "project":
+            continue
         try:
             read_card(r)
-            plan(r)
         except Exception as ex:
             r["error"] = str(ex)
-    targets = projects if mode == "all" else []
-    if mode == "sample":
-        targets = [
-            r
-            for r in projects
-            if r["date"] == "2026-12-08" and "реімбурсац" in r["title"].lower()
-        ]
+            r["blocked"] = "Не вдалося отримати картку МОЗ."
+        normalize(r)
         if (
-            len(targets) != 1
-            or targets[0].get("strategy") != "Б"
-            or len(targets[0].get("selected_labels", [])) != 2
+            scope == "pharma"
+            and not r.get("error")
+            and not re.search(PHARMA, r["name"] + " " + r.get("text", ""), re.I)
         ):
-            save()
-            raise SystemExit(
-                "Контрольний проєкт 08.12.2026 не знайдено або комплект змінився. Запитів до Gemini немає."
-            )
-    for r in targets:
-        if r.get("error") or r.get("blocked"):
+            r["out_of_scope"] = True
             continue
-        if live and budget["calls"] >= budget["limit"]:
-            r["blocked"] = "Ліміт запитів вичерпано"
-            continue
-        try:
-            selected = plan(r)
-            download(r, selected)
-            if any(f.get("error") or not f.get("pages") for f in selected):
-                raise ValueError("Неповний пакет PDF")
-            analyze(r, selected, live, budget)
-        except Exception as ex:
-            r["error"] = str(ex)
-            print("::warning::", type(ex).__name__, r["date"])
-        save()
-    save()
-    print(
-        "Публікацій",
-        len(rows),
-        "Проєктів",
-        len(projects),
-        "Запитів Gemini",
-        budget["calls"],
-        "Висновків",
-        sum("summary" in r for r in projects),
+        projects.append(r)
+        if not r.get("blocked"):
+            try:
+                process(r, state, budget, live)
+            except Exception as ex:
+                r["error"] = (
+                    type(ex).__name__ if not isinstance(ex, RuntimeError) else str(ex)
+                )
+                r["blocked"] = "Резюме недоступне. Див. матеріали МОЗ."
+        if r.get("blocked") and live:
+            print("::warning::", r["date"], r["blocked"], r.get("error", ""))
+    projects.sort(key=lambda r: r["date"], reverse=True)
+    (OUT / "manifest.json").write_text(
+        json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    if any("error" in r for r in projects) or (
-        mode == "sample" and targets[0].get("blocked")
-    ):
-        raise SystemExit("Є помилки. Див. manifest.json")
+    (OUT / "digest.html").write_text(
+        render(projects, start, end, TODAY), encoding="utf-8"
+    )
+    usage = dict(
+        model=MODEL,
+        calls=budget["calls"],
+        pages_attempted=cap - budget["remaining"],
+        results=[
+            dict(
+                url=r["url"],
+                usage=r.get("usageMetadata"),
+                cached=r.get("cached", False),
+                files=r.get("selected_labels", []),
+                error=r.get("error"),
+            )
+            for r in projects
+        ],
+    )
+    (OUT / "usage.json").write_text(
+        json.dumps(usage, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    print(
+        start,
+        end,
+        "публікацій",
+        len(rows),
+        "проєктів у дайджесті",
+        len(projects),
+        "викликів Gemini",
+        budget["calls"],
+        "резюме",
+        sum(bool(r.get("summary")) for r in projects),
+    )
+    if mode == "send" or oldcache != sha(json.dumps(state["cache"], sort_keys=True)):
+        persist(state)
+    if mode == "send" and projects:
+        deliver(projects, state, start, end, lambda: persist(state), OUT)
 
 
 if __name__ == "__main__":
