@@ -20,12 +20,23 @@ def clean(x):
 def get(url):
     if urlsplit(url).netloc != "moz.gov.ua" or not url.startswith("https://"):
         raise ValueError("Стороння адреса")
-    time.sleep(0.7)
-    r = S.get(url, timeout=(15, 65), allow_redirects=False)
-    print(r.status_code, len(r.content), url[:110], flush=True)
-    if r.status_code != 200:
-        raise RuntimeError("HTTP " + str(r.status_code))
-    return r.content
+    for attempt in range(3):
+        time.sleep((0.7, 3, 8)[attempt])
+        try:
+            r = S.get(url, timeout=(15, 65), allow_redirects=False)
+        except (
+            requests.Timeout,
+            requests.ConnectionError,
+            requests.exceptions.ChunkedEncodingError,
+        ):
+            if attempt == 2:
+                raise
+            continue
+        print(r.status_code, len(r.content), url[:110], flush=True)
+        if r.status_code == 200:
+            return r.content
+        if not 500 <= r.status_code < 600 or attempt == 2:
+            raise RuntimeError("HTTP " + str(r.status_code))
 
 
 def html(url):
@@ -184,9 +195,11 @@ PROMPT = """Підготуй нейтральне юридичне резюме 
 
 Для розрахунків поясни, як змінюються база, ставки, одиниці виміру та значення складових, від яких залежить результат. Збережи особливі правила для окремих категорій. Не наводь формул без пояснення. Зазначай перехідні правила й умови набрання чинності, лише якщо вони прямо передбачені. Не коментуй відсутність дати. Якщо суттєвий фрагмент неможливо прочитати, коротко вкажи межі доступної інформації.
 
+Зіставляй обидві колонки за змістом, навіть коли пункт перемістився до іншого рядка або продовжується на наступній сторінці. Якщо правило було в іншому підпункті, не називай його новим. Якщо попередню редакцію неможливо відтворити точно, опиши тільки запропоновану норму. Конкретизуй умови, якщо вони є в тексті. Не роби висновків про зміст відсутніх додатків.
+
 Перед відповіддю звір кожне твердження з проєктною редакцією, особливо щодо адресатів, обмежень, винятків і чисел. Не виводь хід перевірки. Використовуй формулювання «проєктом пропонується», «передбачається». Не описуй пропозиції як чинні норми. Не приписуй розробнику мотивів.
 
-Поверни тільки резюме короткими абзацами, орієнтовно 800–2000 символів залежно від складності. Юридична точність важливіша за стислість. Не розтягуй простий зміст. Без заголовка, вступу, повтору назви, Markdown і посилань на сторінки. Номери актів і пунктів включай у речення, коли вони потрібні для точності."""
+Поверни тільки резюме короткими абзацами, орієнтовно 700–1800 символів із пробілами. Юридична точність важливіша за стислість. Не розтягуй простий зміст. Без заголовка, вступу, повтору назви, Markdown і посилань на сторінки. Номери актів і пунктів включай у речення, коли вони потрібні для точності."""
 
 
 def role(f):
@@ -223,7 +236,7 @@ def plan(r):
     for f in docs:
         f["role"] = role(f)
     is_table = any(f["role"] == "table" for f in docs)
-    roles = ["table", "act", "annex"] if is_table else ["act", "changes", "annex"]
+    roles = ["table", "act"] if is_table else ["act", "changes", "annex"]
     r["strategy"] = "Б" if is_table else "Без таблиці"
     for f in docs:
         f["selected"] = f["role"] in roles
@@ -233,7 +246,7 @@ def plan(r):
         r["blocked"] = "Не ідентифіковано проєкт акта"
     elif any(not urlsplit(f["url"]).path.lower().endswith(".pdf") for f in selected):
         r["blocked"] = "Серед вибраних документів є файл іншого формату"
-    elif any(f["role"] == "unknown" for f in docs):
+    elif not is_table and any(f["role"] == "unknown" for f in docs):
         r["blocked"] = "Невизначений тип вкладення"
     elif (
         not is_table
@@ -279,9 +292,37 @@ def payload(selected):
     }
 
 
+FILE_LIMIT = 50
+
+
+def retry_delay(res, attempt):
+    delay = str(res.headers.get("Retry-After", "")).strip()
+    if delay.isdecimal():
+        return int(delay)
+    if delay:
+        try:
+            from email.utils import parsedate_to_datetime
+
+            return max(
+                1, int(parsedate_to_datetime(delay).timestamp() - time.time()) + 1
+            )
+        except (TypeError, ValueError, OverflowError):
+            pass
+    if res.status_code == 429:
+        try:
+            for d in res.json()["error"]["details"]:
+                if "retryDelay" in d:
+                    return int(float(d["retryDelay"].rstrip("s"))) + 1
+        except (KeyError, ValueError, TypeError, AttributeError):
+            pass
+    return (10 if res.status_code == 429 else 4) * (attempt + 1)
+
+
 def analyze(r, selected, live, budget):
     if r.get("blocked"):
         return
+    if not selected or any(not 1 <= f["pages"] <= FILE_LIMIT for f in selected):
+        raise ValueError("Відбір PDF поза лімітом")
     pages = sum(f["pages"] for f in selected)
     r["pages"] = pages
     if (
@@ -301,22 +342,44 @@ def analyze(r, selected, live, budget):
     if budget["calls"]:
         time.sleep(4)
     request = payload(selected)
-    budget["remaining"] -= pages
-    budget["calls"] += 1
-    r["attempted"] = True
-    res = requests.post(
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        + MODEL
-        + ":generateContent",
-        json=request,
-        headers={"x-goog-api-key": key},
-        timeout=(15, 180),
-        allow_redirects=False,
-    )
-    if res.status_code != 200:
-        if res.status_code in (401, 403, 429):
-            budget["limit"] = budget["calls"]
-        raise RuntimeError("Gemini HTTP " + str(res.status_code))
+    for attempt in range(3):
+        if budget["calls"] >= budget["limit"] or pages > budget["remaining"]:
+            r["blocked"] = "Вичерпано бюджет повторних спроб."
+            return
+        budget["remaining"] -= pages
+        budget["calls"] += 1
+        r["attempted"] = True
+        try:
+            res = requests.post(
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                + MODEL
+                + ":generateContent",
+                json=request,
+                headers={"x-goog-api-key": key},
+                timeout=(15, 180),
+                allow_redirects=False,
+            )
+        except (requests.ConnectionError, requests.Timeout):
+            if attempt == 2:
+                raise
+            delay = 4 * (attempt + 1)
+            status = "timeout"
+        else:
+            status = res.status_code
+            if status == 200:
+                break
+            delay = retry_delay(res, attempt)
+            if status in (401, 403) or (
+                status == 429
+                and (attempt == 2 or delay > 60 or budget["remaining"] < pages)
+            ):
+                budget["limit"] = budget["calls"]
+            if status not in (429, 500, 502, 503, 504) or attempt == 2 or delay > 60:
+                raise RuntimeError("Gemini HTTP " + str(status))
+        if budget["calls"] >= budget["limit"] or pages > budget["remaining"]:
+            raise RuntimeError("Gemini " + str(status) + " — ліміт повторних спроб")
+        print("Gemini", status, "повтор через", delay, "с")
+        time.sleep(delay)
     result = res.json()
     r["usageMetadata"] = result.get("usageMetadata", {})
     c = result.get("candidates", [{}])[0]
@@ -328,6 +391,8 @@ def analyze(r, selected, live, budget):
     if c.get("finishReason") != "STOP" or not answer:
         raise ValueError("Gemini не повернув повного висновку")
     r["summary"] = answer
+    if len(answer) > 1800:
+        print("::warning::Резюме довше орієнтира", len(answer))
 
 
 def download(r, selected):
@@ -337,22 +402,38 @@ def download(r, selected):
         if not urlsplit(f["url"]).path.lower().endswith(".pdf"):
             continue
         try:
-            data = get(f["url"])
-            if b"%PDF-" not in data[:1024] or b"%%EOF" not in data[-4096:]:
-                raise ValueError("Неповний PDF")
             path = folder / (
                 f"{i:02}_" + re.sub(r"[^\w-]+", "_", f["label"])[:70] + ".pdf"
             )
-            path.write_bytes(data)
-            f.update(
-                path=str(path.relative_to(OUT)), sha256=hashlib.sha256(data).hexdigest()
-            )
-            result = subprocess.check_output(
-                ["pdfinfo", str(path)],
-                timeout=45,
-                env={"PATH": os.environ["PATH"], "LC_ALL": "C"},
-            ).decode(errors="replace")
-            f["pages"] = int(re.search(r"(?m)^Pages:\s+(\d+)", result)[1])
+            for trial in range(2):
+                data = get(f["url"])
+                try:
+                    if b"%PDF-" not in data[:1024] or b"%%EOF" not in data[-4096:]:
+                        raise ValueError("Неповний PDF")
+                    path.write_bytes(data)
+                    result = subprocess.check_output(
+                        ["pdfinfo", str(path)],
+                        timeout=45,
+                        env={"PATH": os.environ["PATH"], "LC_ALL": "C"},
+                    ).decode(errors="replace")
+                    pages = re.search(r"(?m)^Pages:\s+(\d+)", result)
+                    if not pages or not int(pages[1]):
+                        raise ValueError("Некоректний PDF")
+                    f.update(
+                        pages=int(pages[1]),
+                        path=str(path.relative_to(OUT)),
+                        sha256=hashlib.sha256(data).hexdigest(),
+                    )
+                    break
+                except (
+                    ValueError,
+                    subprocess.CalledProcessError,
+                    subprocess.TimeoutExpired,
+                ):
+                    path.unlink(missing_ok=True)
+                    if trial:
+                        raise
+                    time.sleep(2)
         except Exception as ex:
             f["error"] = str(ex)
 
@@ -470,8 +551,18 @@ def normalize(r):
     r["contact"] = (
         contact[1].strip() if contact else (department[0].strip() if department else "")
     )
+    evidence = " ".join(r.get("submission_evidence", [])) or terms
+    postal = re.search(
+        r"(?:вул\.\s*[^,;]{2,45},?\s*\d+[а-яА-Я]?,\s*м\.\s*Київ,\s*\d{5}|(?:м\.\s*Київ,\s*\d{5}|\d{5},\s*м\.\s*Київ),\s*вул\.\s*[^,;\d]{2,45},?\s*\d+[а-яА-Я]?)",
+        evidence,
+        re.I,
+    )
+    if postal:
+        r["postal"] = postal[0]
+    local = re.findall(r"\bтел\.?\s*:?\s*(\d{3}-\d{2}-\d{2})\b", evidence, re.I)
+    r["phones"] = list(dict.fromkeys(r.get("phones", []) + local))
     channels = []
-    if re.search("письмов", terms, re.I):
+    if postal or re.search("письмов", terms, re.I):
         channels.append("письмово")
     if re.search("електронн.*(?:форм|вигляд|пошт)", terms, re.I):
         channels.append("електронно")
@@ -529,46 +620,26 @@ def render(rows, start, end, today):
         """<!doctype html><html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     <style>@media screen and (max-width:680px){.digest thead{display:none}.digest,.digest tbody,.digest tr,.digest td{display:block!important;width:100%!important;box-sizing:border-box}.digest tr{margin-bottom:20px}.digest td{font-size:14px}.mobile{display:block!important;font-weight:bold;color:#325869;margin-bottom:6px}}</style></head>
     <body style="margin:0;background:#fff;color:#24272a;font:13px/1.5 Arial,sans-serif"><div style="max-width:1160px;margin:0 auto;padding:16px"><div style="height:4px;background:#f1de22;font-size:1px">&nbsp;</div>""",
-        f'<h1 style="font-size:19px;margin:12px 0">{TITLE}</h1><p style="margin:4px 0">Період: <b>{fmt(start)} – {fmt(end)}</b></p><p style="margin:4px 0 16px">Нових публікацій: <b>{len(rows)}</b>.</p>',
+        f'<h1 style="font-size:19px;margin:12px 0">{TITLE}</h1><p style="margin:4px 0">Період: <b>{fmt(start)} – {fmt(end)}</b></p><p style="margin:4px 0 16px">Проєктів у дайджесті: <b>{len(rows)}</b>.</p>',
     ]
-    headings = [
-        "Оприлюднення і строк",
-        "Назва проєкту",
-        "AI Summary ✨",
-        "Подання пропозицій",
-    ]
+    headings = ["Проєкт і подання пропозицій", "AI Summary ✨"]
     if rows:
         s.append(
             f'<table class="digest" cellpadding="0" cellspacing="0" style="{table}"><thead><tr>'
         )
-        for label, width in zip(headings, [17, 27, 36, 20]):
+        for label, width in zip(headings, [38, 62]):
             s.append(
                 f'<th width="{width}%" bgcolor="#f3f5f6" style="{cell};width:{width}%">{label}</th>'
             )
         s.append("</tr></thead><tbody>")
     for r in rows:
         when = (
-            "<b>Оприлюднено</b><br>"
+            "<b>Оприлюднено</b> "
             + fmt(date.fromisoformat(r["date"]))
-            + "<br><br>"
+            + "<br>"
             + due(r, today)
         )
         title = "<strong>" + esc(r["name"]) + "</strong>"
-        title += (
-            '<div style="margin:10px 0;color:#444">Публікація: МОЗ України</div>'
-            + link(r["url"], "Сторінка МОЗ")
-        )
-        links = [
-            link(f["url"], label)
-            for f in r.get("files", [])
-            if (
-                label := {"table": "Порівняльна таблиця", "act": "Проєкт акта"}.get(
-                    f.get("role")
-                )
-            )
-        ]
-        if links:
-            title += "<br>" + "<br>".join(links)
         summ = r.get("summary", "")
         summary = (
             "".join(
@@ -584,6 +655,8 @@ def render(rows, start, end, today):
         contacts = []
         if r.get("contact"):
             contacts.append("<b>Контакт:</b> " + esc(r["contact"]))
+        if r.get("postal"):
+            contacts.append("<b>Адреса:</b> " + esc(r["postal"]))
         if r.get("emails"):
             contacts.append(
                 "<b>Email:</b><br>"
@@ -591,11 +664,27 @@ def render(rows, start, end, today):
             )
         if r.get("phones"):
             contacts.append("<b>Телефон:</b> " + esc(", ".join(r["phones"])))
-        if r.get("form"):
-            contacts.append("<b>Форма:</b> " + esc(r["form"]))
-        contacts.append(link(r["url"], "Умови подання"))
+        method = "<b>Спосіб подання:</b> " + esc(
+            r.get("form") or "див. повідомлення МОЗ"
+        )
+        sections = [title, when, method]
+        if contacts:
+            sections.append("<br>".join(contacts))
+        sections.append(link(r["url"], "Сторінка МОЗ"))
+        info = "".join(
+            '<div style="margin:0 0 9px">' + part + "</div>" for part in sections
+        )
+        extra = " ".join(
+            x for x in [r.get("basis") if summ else "", r.get("note")] if x
+        )
+        if extra:
+            summary += (
+                '<div style="font-size:12px;color:#59636b;margin-top:8px">'
+                + esc(extra)
+                + "</div>"
+            )
         s.append("<tr>")
-        for i, x in enumerate([when, title, summary, "<br><br>".join(contacts)]):
+        for i, x in enumerate([info, summary]):
             s.append(
                 f'<td style="{cell}"><span class="mobile" style="display:none">{headings[i]}</span>{x}</td>'
             )
@@ -606,7 +695,7 @@ def render(rows, start, end, today):
         s.append("<p>За цей період публікацій за обраними умовами не знайдено.</p>")
     s.append(
         '<p style="color:#626970;font-size:11px;margin-top:14px">Дайджест сформовано за публікаціями розділу '
-        + link(ROOT, "«Громадське обговорення» МОЗ України")
+        + "«Громадське обговорення» МОЗ України"
         + ". Кількість днів визначено станом на "
         + fmt(today)
         + ". Орієнтовні дати розраховано за календарем без перенесення вихідних. Перед поданням пропозицій звірте строк і реквізити з офіційним повідомленням.</p></div></body></html>"
@@ -614,7 +703,7 @@ def render(rows, start, end, today):
     return "".join(s)
 
 
-def deliver(rows, state, left, right, persist, out):
+def addresses():
     recipients = list(
         dict.fromkeys(
             x.strip().lower()
@@ -622,6 +711,20 @@ def deliver(rows, state, left, right, persist, out):
             if x.strip()
         )
     )
+    return recipients
+
+
+def eligible(state, rid, uid, resend=False):
+    if not resend and uid in state["sent"].get(rid, {}):
+        return False
+    return not any(
+        run["recipient"] == rid and run["status"] == "sending" and uid in run["ids"]
+        for run in state["runs"].values()
+    )
+
+
+def deliver(rows, state, left, right, persist, out, resend=False):
+    recipients = addresses()
     user = (os.getenv("SMTP_USERNAME") or os.getenv("SMTP_USER", "")).strip()
     host = os.getenv("SMTP_HOST") or "smtp.gmail.com"
     port = int(os.getenv("SMTP_PORT") or 465)
@@ -652,21 +755,28 @@ def deliver(rows, state, left, right, persist, out):
                 "::warning::Повтор непідтверджених публікацій заблоковано",
                 len(uncertain),
             )
-        pending = [r for r in rows if r["id"] not in sent and r["id"] not in uncertain]
+        pending = [r for r in rows if eligible(state, rid, r["id"], resend)]
         if not pending:
             continue
         batch = sha(rid + "|" + ",".join(sorted(r["id"] for r in pending)))
+        if resend:
+            import uuid
+
+            batch = sha(batch + uuid.uuid4().hex)
         content = render(pending, left, right, TODAY)
-        (out / f"digest-{i}.html").write_text(content, encoding="utf-8")
+        if len(pending) != len(rows):
+            (out / f"digest-{i}.html").write_text(content, encoding="utf-8")
         msg = EmailMessage()
-        msg["Subject"] = f"{subject} | {fmt(left)} – {fmt(right)}"
+        msg["Subject"] = (
+            "[Повтор] " if resend else ""
+        ) + f"{subject} | {fmt(left)} – {fmt(right)}"
         msg["From"] = formataddr((sender, user))
         msg["To"] = addr
         msg["Date"] = formatdate(localtime=False)
         msg["Message-ID"] = f'<consult-{batch}@{user.split("@")[-1]}>'
         msg.set_content(
             "\n\n".join(
-                f'{fmt(date.fromisoformat(r["date"]))} {r["title"]}\n{r["url"]}\n{r.get("summary","")}'
+                f'{fmt(date.fromisoformat(r["date"]))} {r["title"]}\n{r["url"]}\n{r.get("summary") or r.get("blocked","")} {r.get("basis","")} {r.get("note","")}'
                 for r in pending
             )
         )
@@ -686,6 +796,9 @@ def deliver(rows, state, left, right, persist, out):
                 started=datetime.now(ZoneInfo("Europe/Kyiv")).isoformat(),
                 ids=[r["id"] for r in pending],
                 period=[str(left), str(right)],
+                weekly=not os.getenv("DATE_FROM", "").strip(),
+                resend=resend,
+                scope=os.getenv("SCOPE", "all"),
             )
             persist()
             try:
@@ -716,6 +829,7 @@ def deliver(rows, state, left, right, persist, out):
             if smtp:
                 smtp.close()
     if failed:
+        persist()
         raise RuntimeError("Не всі відправлення підтверджені")
 
     print("Листів прийнято SMTP", count)
@@ -747,10 +861,39 @@ def process(r, state, budget, live):
     if not live:
         r["blocked"] = "Аналіз вимкнено для цього запуску."
         return
+    if budget["calls"] >= budget["limit"] and not state["cache"].get(r["id"]):
+        r["blocked"] = "Ліміт запитів вичерпано або Gemini недоступна."
+        return
     download(r, selected)
+    omitted = []
+    for f in selected:
+        if f.get("pages", 0) > FILE_LIMIT:
+            f.update(selected=False, skip_reason="over_50_pages")
+            omitted.append(f["label"] + " (" + str(f["pages"]) + " с.)")
+            (OUT / f["path"]).unlink(missing_ok=True)
+            f.pop("path", None)
+    selected = [f for f in selected if f["selected"]]
+    r["selected_labels"] = [f["label"] for f in selected]
+    if omitted:
+        r["note"] = (
+            "Через обсяг понад 50 сторінок пропущено " + ", ".join(omitted) + "."
+        )
+    if not any(f["role"] in ("act", "table") for f in selected):
+        r["blocked"] = (
+            "Для резюме бракує проєкту акта або порівняльної таблиці в межах ліміту."
+        )
+        return
     if any(f.get("error") or not f.get("pages") for f in selected):
         r["blocked"] = "Неповний комплект PDF. Див. матеріали МОЗ."
         return
+    if any(f["role"] == "table" for f in selected):
+        r["basis"] = (
+            "За порівняльною таблицею та проєктом акта."
+            if any(f["role"] == "act" for f in selected)
+            else "Лише за порівняльною таблицею."
+        )
+    elif omitted and all(f["role"] == "act" for f in selected):
+        r["basis"] = "Лише за текстом проєкту акта."
     fingerprint = sha(
         json.dumps([MODEL, PROMPT, [(d["role"], d["sha256"]) for d in selected]])
     )
@@ -769,13 +912,15 @@ def main():
     mode = os.getenv("MODE", "preview")
     scope = os.getenv("SCOPE", "all")
     live = os.getenv("USE_GEMINI", "false").lower() == "true"
-    start, end = period(
-        TODAY, os.getenv("DATE_FROM", "").strip(), os.getenv("DATE_TO", "").strip()
-    )
+    a, b = os.getenv("DATE_FROM", "").strip(), os.getenv("DATE_TO", "").strip()
+    start, end = period(TODAY, a, b)
+    if mode == "resend" and not (a and b):
+        raise ValueError("Для повторного листа потрібні обидві дати")
+    sending = mode in ("send", "resend")
     calls = int(os.getenv("MAX_CALLS", "12"))
     cap = int(os.getenv("MAX_PAGES", "200"))
     if (
-        mode not in ("send", "preview")
+        mode not in ("send", "preview", "resend")
         or scope not in ("all", "pharma")
         or not 1 <= calls <= 50
         or not 1 <= cap <= 1000
@@ -783,7 +928,7 @@ def main():
         raise ValueError("Перевірте параметри")
     if live and not os.getenv("GEMINI_API_KEY", "").strip():
         raise RuntimeError("Потрібен GEMINI_API_KEY або вимкніть use_gemini")
-    if mode == "send" and not (
+    if sending and not (
         (os.getenv("SMTP_USERNAME") or os.getenv("SMTP_USER", "")).strip()
         and all(os.getenv(k, "").strip() for k in ["SMTP_PASSWORD", "EMAIL_TO"])
     ):
@@ -796,10 +941,41 @@ def main():
     )
     oldcache = sha(json.dumps(state["cache"], sort_keys=True))
     OUT.mkdir(exist_ok=True)
+    recipients = [sha(x) for x in addresses()]
+    if sending and not recipients:
+        raise ValueError("Перевірте EMAIL_TO")
+    if not a:
+        start -= timedelta(days=7)
+        for rid in recipients:
+            # Довша перерва між запусками. Не враховуємо ручні повтори.
+            ends = [
+                date.fromisoformat(run["period"][1])
+                for run in state["runs"].values()
+                if run["recipient"] == rid
+                and run["status"] == "sent"
+                and not run.get("resend")
+                and run.get("scope", "all") == scope
+                and run.get("weekly", True)
+            ]
+            if ends:
+                start = min(start, max(ends) + timedelta(days=1))
     rows = catalog(start, end)
     projects = []
     for r in rows:
         if r["kind"] != "project":
+            continue
+        uid = sha(r["url"])
+        if sending and not any(
+            eligible(state, rid, uid, mode == "resend") for rid in recipients
+        ):
+            r["skipped"] = "sent_or_unconfirmed"
+            if any(
+                uid in run["ids"]
+                and run["status"] == "sending"
+                and run["recipient"] in recipients
+                for run in state["runs"].values()
+            ):
+                print("::warning::Заблоковано повтор непідтвердженого листа", uid[:12])
             continue
         try:
             read_card(r)
@@ -843,6 +1019,8 @@ def main():
                 cached=r.get("cached", False),
                 files=r.get("selected_labels", []),
                 error=r.get("error"),
+                blocked=r.get("blocked"),
+                note=r.get("note"),
             )
             for r in projects
         ],
@@ -862,10 +1040,12 @@ def main():
         "резюме",
         sum(bool(r.get("summary")) for r in projects),
     )
-    if mode == "send" or oldcache != sha(json.dumps(state["cache"], sort_keys=True)):
+    if not sending and oldcache != sha(json.dumps(state["cache"], sort_keys=True)):
         persist(state)
-    if mode == "send" and projects:
-        deliver(projects, state, start, end, lambda: persist(state), OUT)
+    if sending and projects:
+        deliver(
+            projects, state, start, end, lambda: persist(state), OUT, mode == "resend"
+        )
 
 
 if __name__ == "__main__":
