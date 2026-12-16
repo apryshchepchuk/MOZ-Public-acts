@@ -69,6 +69,7 @@ jobs:
           EMAIL_FROM_NAME: ${{ vars.EMAIL_FROM_NAME }}
           EMAIL_SUBJECT_PREFIX: ${{ vars.EMAIL_SUBJECT_PREFIX }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_OWNER: ${{ secrets.EMAIL_OWNER }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
       - uses: actions/upload-artifact@v7
         if: always()
