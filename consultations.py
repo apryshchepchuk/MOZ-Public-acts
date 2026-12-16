@@ -810,20 +810,30 @@ def mail_settings():
         )
     ):
         raise RuntimeError("Перевірте SMTP_USERNAME, SMTP_PASSWORD, EMAIL_TO")
-    return user, host, port, sender, subject, password, recipients
+    owner = os.getenv("EMAIL_OWNER", "").strip().lower()
+    if owner:
+        if not re.fullmatch(r"[a-z0-9_+%-]+(?:\.[a-z0-9_+%-]+)*@[a-z0-9-]+(?:\.[a-z0-9-]+)+", owner):
+            raise RuntimeError("EMAIL_OWNER має містити одну корпоративну адресу без імені")
+        if owner not in recipients:
+            recipients.append(owner)
+    else:
+        print("::warning::EMAIL_OWNER не задано. Відповіді підуть на пошту відправника.")
+    return user, host, port, sender, subject, password, recipients, owner
 
 
 def deliver(rows, content, left, right, settings, resend):
     from email.utils import make_msgid
 
-    user, host, port, sender, subject, password, recipients = settings
+    user, host, port, sender, subject, password, recipients, owner = settings
     msg = EmailMessage()
     msg["Subject"] = (
         "[Повтор] " if resend else ""
     ) + f"{subject} | {fmt(left)} – {fmt(right)}"
     msg["From"] = formataddr((sender, user))
     # BCC recipients are supplied exclusively in the SMTP envelope.
-    msg["To"] = "undisclosed-recipients:;"
+    msg["To"] = owner or "undisclosed-recipients:;"
+    if owner:
+        msg["Reply-To"] = owner
     msg["Date"] = formatdate(localtime=False)
     msg["Message-ID"] = make_msgid(domain=user.split("@")[-1])
     msg.set_content(
@@ -859,11 +869,15 @@ def deliver(rows, content, left, right, settings, resend):
         raise RuntimeError("SMTP відхилив усіх одержувачів")
     print("SMTP прийняв адрес", accepted, "відхилив", len(rejected))
     if rejected:
-        indices = [str(i) for i, addr in enumerate(recipients, 1) if addr in rejected]
-        print(
-            "::warning::Відхилені позиції у списку EMAIL_TO після видалення дублів",
-            ", ".join(indices),
-        )
+        if owner in rejected:
+            print("::warning::SMTP відхилив EMAIL_OWNER")
+        indices = [str(i) for i, addr in enumerate(recipients, 1)
+                   if addr in rejected and addr != owner]
+        if indices:
+            print(
+                "::warning::Відхилені позиції у списку EMAIL_TO після видалення дублів",
+                ", ".join(indices),
+            )
     return accepted, len(rejected)
 
 
