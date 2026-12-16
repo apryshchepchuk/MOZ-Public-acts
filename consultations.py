@@ -602,7 +602,7 @@ def due(r, today):
     suffix = (
         "дата минула" if days < 0 else "сьогодні" if days == 0 else f"ще {days} дн."
     )
-    caption = "Термін подання пропозицій орієнтовно до" if r["estimated"] else "Пропозиції до"
+    caption = "Орієнтовно до" if r["estimated"] else "Пропозиції до"
     return (
         f'<b>{caption}</b><br><strong style="color:{color}">{fmt(dt)} — {suffix}</strong>'
         + (
@@ -629,11 +629,13 @@ def format_summary(value, *, html=False):
             line = esc(line)
         line = re.sub(
             r"(?<!\w)(\*{2,3}|__)(\S(?:.*?\S)?)\1(?!\w)",
-            r"<strong>\2</strong>" if html else r"\2", line,
+            r"<strong>\2</strong>" if html else r"\2",
+            line,
         )
         line = re.sub(
             r"(?<!\w)([*_])(\S(?:.*?\S)?)\1(?!\w)",
-            r"<em>\2</em>" if html else r"\2", line,
+            r"<em>\2</em>" if html else r"\2",
+            line,
         )
         if html:
             if heading and not line.startswith("<strong>"):
@@ -745,16 +747,54 @@ def addresses():
     return recipients
 
 
-def eligible(state, rid, uid, resend=False):
-    if not resend and uid in state["sent"].get(rid, {}):
-        return False
-    return not any(
-        run["recipient"] == rid and run["status"] == "sending" and uid in run["ids"]
-        for run in state["runs"].values()
+def load_history():
+    """One project ledger. Convert v3/v4 recipient histories only on the next save."""
+    if not STATE.exists():
+        return dict(sent_projects={}, cache={}, weekly_end={})
+    old = json.loads(STATE.read_text(encoding="utf-8"))
+    if "sent_projects" in old:
+        old.setdefault("weekly_end", {})
+        old.setdefault("cache", {})
+        return old
+    if not {"sent", "runs", "cache"} <= old.keys():
+        raise ValueError("Невідомий формат історії. Відправлення зупинено.")
+    ledger = {}
+    ends = {}
+    for sent in old["sent"].values():
+        for uid, batch in sent.items():
+            stamp = old["runs"].get(batch, {}).get("finished") or old.get(
+                "last_successful_digest", ""
+            )
+            if uid not in ledger or stamp > ledger[uid]["sent_at"]:
+                ledger[uid] = dict(
+                    sent_at=stamp, published=old["cache"].get(uid, {}).get("date")
+                )
+    for run in old["runs"].values():
+        status = run["status"]
+        if status == "sending":
+            for uid in run["ids"]:
+                ledger.setdefault(uid, dict(status="unconfirmed"))
+        if status != "sent":
+            continue
+        for uid in run["ids"]:
+            if ledger.get(uid, {}).get("status") == "unconfirmed" or uid not in ledger:
+                ledger[uid] = dict(
+                    sent_at=run.get("finished", ""),
+                    published=old["cache"].get(uid, {}).get("date"),
+                )
+        if run.get("weekly", True) and not run.get("resend"):
+            scope = run.get("scope", "all")
+            ends[scope] = max(ends.get(scope, ""), run["period"][1])
+    print("Перехід на спільну історію. Публікацій", len(ledger))
+    return dict(
+        sent_projects=ledger,
+        cache=old["cache"],
+        weekly_end=ends,
+        last_successful_digest=old.get("last_successful_digest"),
     )
 
 
-def deliver(rows, state, left, right, persist, out, resend=False):
+def mail_settings():
     recipients = addresses()
     user = (os.getenv("SMTP_USERNAME") or os.getenv("SMTP_USER", "")).strip()
     host = os.getenv("SMTP_HOST") or "smtp.gmail.com"
@@ -770,100 +810,61 @@ def deliver(rows, state, left, right, persist, out, resend=False):
         )
     ):
         raise RuntimeError("Перевірте SMTP_USERNAME, SMTP_PASSWORD, EMAIL_TO")
-    failed = False
-    count = 0
-    for i, addr in enumerate(recipients, 1):
-        rid = sha(addr)
-        sent = state["sent"].setdefault(rid, {})
-        uncertain = {
-            uid
-            for run in state["runs"].values()
-            if run["recipient"] == rid and run["status"] == "sending"
-            for uid in run["ids"]
-        }
-        if uncertain:
-            print(
-                "::warning::Повтор непідтверджених публікацій заблоковано",
-                len(uncertain),
-            )
-        pending = [r for r in rows if eligible(state, rid, r["id"], resend)]
-        if not pending:
-            continue
-        batch = sha(rid + "|" + ",".join(sorted(r["id"] for r in pending)))
-        if resend:
-            import uuid
+    return user, host, port, sender, subject, password, recipients
 
-            batch = sha(batch + uuid.uuid4().hex)
-        content = render(pending, left, right, TODAY)
-        if len(pending) != len(rows):
-            (out / f"digest-{i}.html").write_text(content, encoding="utf-8")
-        msg = EmailMessage()
-        msg["Subject"] = (
-            "[Повтор] " if resend else ""
-        ) + f"{subject} | {fmt(left)} – {fmt(right)}"
-        msg["From"] = formataddr((sender, user))
-        msg["To"] = addr
-        msg["Date"] = formatdate(localtime=False)
-        msg["Message-ID"] = f'<consult-{batch}@{user.split("@")[-1]}>'
-        msg.set_content(
-            "\n\n".join(
-                f'{fmt(date.fromisoformat(r["date"]))} {r["title"]}\n{r["url"]}\n{format_summary(r.get("summary") or r.get("blocked",""))} {summary_note(r)}'
-                for r in pending
-            )
+
+def deliver(rows, content, left, right, settings, resend):
+    from email.utils import make_msgid
+
+    user, host, port, sender, subject, password, recipients = settings
+    msg = EmailMessage()
+    msg["Subject"] = (
+        "[Повтор] " if resend else ""
+    ) + f"{subject} | {fmt(left)} – {fmt(right)}"
+    msg["From"] = formataddr((sender, user))
+    # BCC recipients are supplied exclusively in the SMTP envelope.
+    msg["To"] = "undisclosed-recipients:;"
+    msg["Date"] = formatdate(localtime=False)
+    msg["Message-ID"] = make_msgid(domain=user.split("@")[-1])
+    msg.set_content(
+        "\n\n".join(
+            f'{fmt(date.fromisoformat(r["date"]))} {r["title"]}\n{r["url"]}\n{format_summary(r.get("summary") or r.get("blocked",""))} {summary_note(r)}'
+            for r in rows
         )
-        msg.add_alternative(content, subtype="html")
-        smtp = None
-        try:
-            context = ssl.create_default_context()
-            if port == 465:
-                smtp = smtplib.SMTP_SSL(host, port, context=context, timeout=45)
-            else:
-                smtp = smtplib.SMTP(host, port, timeout=45)
-                smtp.starttls(context=context)
-            smtp.login(user, password)
-            run = state["runs"][batch] = dict(
-                recipient=rid,
-                status="sending",
-                started=datetime.now(ZoneInfo("Europe/Kyiv")).isoformat(),
-                ids=[r["id"] for r in pending],
-                period=[str(left), str(right)],
-                weekly=not os.getenv("DATE_FROM", "").strip(),
-                resend=resend,
-                scope=os.getenv("SCOPE", "all"),
-            )
-            persist()
+    )
+    msg.add_alternative(content, subtype="html")
+    smtp = None
+    try:
+        context = ssl.create_default_context()
+        if port == 465:
+            smtp = smtplib.SMTP_SSL(host, port, context=context, timeout=45)
+        else:
+            smtp = smtplib.SMTP(host, port, timeout=45)
+            smtp.starttls(context=context)
+        smtp.login(user, password)
+        rejected = smtp.send_message(msg, from_addr=user, to_addrs=recipients)
+    except (OSError, smtplib.SMTPException) as exc:
+        raise RuntimeError(
+            "Відправлення SMTP не підтверджено. Перевірте Надіслані перед повтором. "
+            + type(exc).__name__
+        ) from None
+    finally:
+        if smtp is not None:
             try:
-                smtp.send_message(msg)
-            except (
-                smtplib.SMTPRecipientsRefused,
-                smtplib.SMTPSenderRefused,
-                smtplib.SMTPDataError,
-            ):
-                run["status"] = "rejected"
-                persist()
-                raise
-            count += 1
-            run.update(
-                status="sent",
-                finished=datetime.now(ZoneInfo("Europe/Kyiv")).isoformat(),
-            )
-            for r in pending:
-                sent[r["id"]] = batch
-            state["last_successful_digest"] = datetime.now(
-                ZoneInfo("Europe/Kyiv")
-            ).isoformat()
-            persist()
-        except (OSError, smtplib.SMTPException) as exc:
-            failed = True
-            print("::error::SMTP", i, type(exc).__name__)
-        finally:
-            if smtp:
                 smtp.close()
-    if failed:
-        persist()
-        raise RuntimeError("Не всі відправлення підтверджені")
-
-    print("Листів прийнято SMTP", count)
+            except OSError:
+                pass
+    accepted = len(recipients) - len(rejected)
+    if accepted <= 0:
+        raise RuntimeError("SMTP відхилив усіх одержувачів")
+    print("SMTP прийняв адрес", accepted, "відхилив", len(rejected))
+    if rejected:
+        indices = [str(i) for i, addr in enumerate(recipients, 1) if addr in rejected]
+        print(
+            "::warning::Відхилені позиції у списку EMAIL_TO після видалення дублів",
+            ", ".join(indices),
+        )
+    return accepted, len(rejected)
 
 
 def persist(state):
@@ -959,54 +960,31 @@ def main():
         raise ValueError("Перевірте параметри")
     if live and not os.getenv("GEMINI_API_KEY", "").strip():
         raise RuntimeError("Потрібен GEMINI_API_KEY або вимкніть use_gemini")
-    if sending and not (
-        (os.getenv("SMTP_USERNAME") or os.getenv("SMTP_USER", "")).strip()
-        and all(os.getenv(k, "").strip() for k in ["SMTP_PASSWORD", "EMAIL_TO"])
-    ):
-        raise RuntimeError("Перевірте поштові секрети")
+    settings = mail_settings() if sending else None
     budget = dict(limit=calls, remaining=cap, calls=0)
-    state = (
-        json.loads(STATE.read_text(encoding="utf-8"))
-        if STATE.exists()
-        else dict(sent={}, runs={}, cache={})
-    )
+    state = load_history()
+    ledger = state["sent_projects"]
     oldcache = sha(json.dumps(state["cache"], sort_keys=True))
     OUT.mkdir(exist_ok=True)
-    recipients = [sha(x) for x in addresses()]
-    if sending and not recipients:
-        raise ValueError("Перевірте EMAIL_TO")
     if not a:
         start -= timedelta(days=7)
-        for rid in recipients:
-            # Довша перерва між запусками. Не враховуємо ручні повтори.
-            ends = [
-                date.fromisoformat(run["period"][1])
-                for run in state["runs"].values()
-                if run["recipient"] == rid
-                and run["status"] == "sent"
-                and not run.get("resend")
-                and run.get("scope", "all") == scope
-                and run.get("weekly", True)
-            ]
-            if ends:
-                start = min(start, max(ends) + timedelta(days=1))
+        last = state["weekly_end"].get(scope)
+        if last:
+            start = min(start, date.fromisoformat(last) + timedelta(days=1))
+    print("Спільна історія. Записів", len(ledger))
     rows = catalog(start, end)
     projects = []
     for r in rows:
         if r["kind"] != "project":
             continue
         uid = sha(r["url"])
-        if sending and not any(
-            eligible(state, rid, uid, mode == "resend") for rid in recipients
-        ):
-            r["skipped"] = "sent_or_unconfirmed"
-            if any(
-                uid in run["ids"]
-                and run["status"] == "sending"
-                and run["recipient"] in recipients
-                for run in state["runs"].values()
-            ):
-                print("::warning::Заблоковано повтор непідтвердженого листа", uid[:12])
+        if mode == "send" and uid in ledger:
+            r["skipped"] = ledger[uid].get("status", "sent")
+            if r["skipped"] == "unconfirmed":
+                print(
+                    "::warning::Пропущено запис v4 з непідтвердженим відправленням",
+                    uid[:12],
+                )
             continue
         try:
             read_card(r)
@@ -1036,9 +1014,9 @@ def main():
     (OUT / "manifest.json").write_text(
         json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    (OUT / "digest.html").write_text(
-        render(projects, start, end, TODAY), encoding="utf-8"
-    )
+    content = render(projects, start, end, TODAY)
+    (OUT / "digest.html").write_text(content, encoding="utf-8")
+    print("Пропущено за історією", sum("skipped" in r for r in rows))
     usage = dict(
         model=MODEL,
         calls=budget["calls"],
@@ -1071,11 +1049,38 @@ def main():
         "резюме",
         sum(bool(r.get("summary")) for r in projects),
     )
-    if not sending and oldcache != sha(json.dumps(state["cache"], sort_keys=True)):
+    if not sending:
+        if oldcache != sha(json.dumps(state["cache"], sort_keys=True)):
+            persist(state)
+        return
+    if not projects:
+        return
+    accepted, refused = deliver(
+        projects, content, start, end, settings, mode == "resend"
+    )
+    stamp = datetime.now(ZoneInfo("Europe/Kyiv")).isoformat()
+    state["last_delivery"] = dict(
+        sent_at=stamp, accepted=accepted, refused=refused, period=[str(start), str(end)]
+    )
+    for r in projects:
+        entry = dict(published=r["date"], sent_at=stamp)
+        if refused:
+            entry["status"] = "partial"
+        ledger[r["id"]] = entry
+    if not refused:
+        state["last_successful_digest"] = stamp
+        if not a and mode == "send":
+            state["weekly_end"][scope] = str(end)
+    try:
         persist(state)
-    if sending and projects:
-        deliver(
-            projects, state, start, end, lambda: persist(state), OUT, mode == "resend"
+    except Exception:
+        print(
+            "::error::SMTP прийняв лист, але історію не збережено. Повторний запуск може створити дубль."
+        )
+        raise
+    if refused:
+        raise RuntimeError(
+            "SMTP частково прийняв лист. Спільну історію збережено, автоматичної повторної розсилки не буде."
         )
 
 
