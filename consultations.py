@@ -1,16 +1,37 @@
-import os, re, time, json, hashlib, subprocess
-from datetime import date, datetime, timedelta
-from zoneinfo import ZoneInfo
-from pathlib import Path
-from urllib.parse import urljoin, urlsplit, unquote, quote
-from html import escape as esc
-from bs4 import BeautifulSoup
-import requests
+"""Ручний запуск дайджесту громадських обговорень МОЗ."""
 
+import base64
+import calendar
+import hashlib
+import json
+import os
+import re
+import smtplib
+import ssl
+import subprocess
+import time
+from datetime import date, datetime, timedelta
+from email.message import EmailMessage
+from email.utils import formataddr, formatdate, make_msgid, parsedate_to_datetime
+from html import escape as esc
+from pathlib import Path
+from urllib.parse import quote, unquote, urljoin, urlsplit
+from zoneinfo import ZoneInfo
+
+import requests
+from bs4 import BeautifulSoup
+
+STATE = Path("data/moz_consultations.json")
+KYIV = ZoneInfo("Europe/Kyiv")
+TODAY = datetime.now(KYIV).date()
+TITLE = "Моніторинг проєктів НПА МОЗ"
+FILE_LIMIT = 50
 ROOT = "https://moz.gov.ua/uk/gromadske-obgovorennja"
 OUT = Path("output")
 S = requests.Session()
-months = "січня лютого березня квітня травня червня липня серпня вересня жовтня листопада грудня".split()
+months = (
+    "січня лютого березня квітня травня червня липня серпня вересня жовтня листопада грудня".split()
+)
 
 
 def clean(x):
@@ -71,7 +92,9 @@ def catalog(start, end):
             kind = (
                 "report"
                 if re.match(r"^\W*звіт\b", title, re.I)
-                else "project" if re.search("про[еє]кт", title, re.I) else "other"
+                else "project"
+                if re.search("про[еє]кт", title, re.I)
+                else "other"
             )
             rows[href] = dict(date=str(dt), title=title, url=href, kind=kind)
         if min(days) < start:
@@ -158,9 +181,7 @@ def read_card(r):
         )
     context = " ".join(evidence)
     emails = list(
-        dict.fromkeys(
-            x.lower() for x in re.findall(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", context)
-        )
+        dict.fromkeys(x.lower() for x in re.findall(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", context))
     )[:5]
     phones = list(
         dict.fromkeys(
@@ -171,8 +192,9 @@ def read_card(r):
             )
         )
     )
-    r.update(phones=phones, submission_evidence=list(dict.fromkeys(evidence)))
     r.update(
+        phones=phones,
+        submission_evidence=list(dict.fromkeys(evidence)),
         text=text,
         terms=terms,
         emails=emails,
@@ -248,18 +270,12 @@ def plan(r):
         r["blocked"] = "Серед вибраних документів є файл іншого формату"
     elif not is_table and any(f["role"] == "unknown" for f in docs):
         r["blocked"] = "Невизначений тип вкладення"
-    elif (
-        not is_table
-        and len(selected) == 1
-        and re.search("внесення змін", r["title"], re.I)
-    ):
+    elif not is_table and len(selected) == 1 and re.search("внесення змін", r["title"], re.I):
         r["blocked"] = "Немає таблиці або окремого тексту змін"
     return selected
 
 
 def payload(selected):
-    import base64
-
     parts = []
     for f in selected:
         data = (OUT / f["path"]).read_bytes()
@@ -292,20 +308,13 @@ def payload(selected):
     }
 
 
-FILE_LIMIT = 50
-
-
 def retry_delay(res, attempt):
     delay = str(res.headers.get("Retry-After", "")).strip()
     if delay.isdecimal():
         return int(delay)
     if delay:
         try:
-            from email.utils import parsedate_to_datetime
-
-            return max(
-                1, int(parsedate_to_datetime(delay).timestamp() - time.time()) + 1
-            )
+            return max(1, int(parsedate_to_datetime(delay).timestamp() - time.time()) + 1)
         except (TypeError, ValueError, OverflowError):
             pass
     if res.status_code == 429:
@@ -319,7 +328,7 @@ def retry_delay(res, attempt):
 
 
 def analyze(r, selected, live, budget):
-    if r.get("blocked"):
+    if not live or r.get("blocked"):
         return
     if not selected or any(not 1 <= f["pages"] <= FILE_LIMIT for f in selected):
         raise ValueError("Відбір PDF поза лімітом")
@@ -331,11 +340,7 @@ def analyze(r, selected, live, budget):
     ):
         r["blocked"] = "Перевищено ліміт сторінок запуску або розмір запиту"
         return
-    if not live:
-        return
-    key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not key:
-        raise ValueError("Немає GEMINI_API_KEY")
+    key = os.environ["GEMINI_API_KEY"].strip()
     if budget["calls"] >= budget["limit"]:
         r["blocked"] = "Ліміт запитів вичерпано"
         return
@@ -343,9 +348,6 @@ def analyze(r, selected, live, budget):
         time.sleep(4)
     request = payload(selected)
     for attempt in range(3):
-        if budget["calls"] >= budget["limit"] or pages > budget["remaining"]:
-            r["blocked"] = "Вичерпано бюджет повторних спроб."
-            return
         budget["remaining"] -= pages
         budget["calls"] += 1
         r["attempted"] = True
@@ -370,8 +372,7 @@ def analyze(r, selected, live, budget):
                 break
             delay = retry_delay(res, attempt)
             if status in (401, 403) or (
-                status == 429
-                and (attempt == 2 or delay > 60 or budget["remaining"] < pages)
+                status == 429 and (attempt == 2 or delay > 60 or budget["remaining"] < pages)
             ):
                 budget["limit"] = budget["calls"]
             if status not in (429, 500, 502, 503, 504) or attempt == 2 or delay > 60:
@@ -384,9 +385,7 @@ def analyze(r, selected, live, budget):
     r["usageMetadata"] = result.get("usageMetadata", {})
     c = result.get("candidates", [{}])[0]
     answer = "\n".join(
-        x.get("text", "")
-        for x in c.get("content", {}).get("parts", [])
-        if not x.get("thought")
+        x.get("text", "") for x in c.get("content", {}).get("parts", []) if not x.get("thought")
     ).strip()
     if c.get("finishReason") != "STOP" or not answer:
         raise ValueError("Gemini не повернув повного висновку")
@@ -396,15 +395,11 @@ def analyze(r, selected, live, budget):
 
 
 def download(r, selected):
-    folder = OUT / hashlib.sha256(r["url"].encode()).hexdigest()[:12]
+    folder = OUT / r["id"][:12]
     folder.mkdir(exist_ok=True)
     for i, f in enumerate(selected, 1):
-        if not urlsplit(f["url"]).path.lower().endswith(".pdf"):
-            continue
         try:
-            path = folder / (
-                f"{i:02}_" + re.sub(r"[^\w-]+", "_", f["label"])[:70] + ".pdf"
-            )
+            path = folder / (f"{i:02}_" + re.sub(r"[^\w-]+", "_", f["label"])[:70] + ".pdf")
             for trial in range(2):
                 data = get(f["url"])
                 try:
@@ -436,16 +431,6 @@ def download(r, selected):
                     time.sleep(2)
         except Exception as ex:
             f["error"] = str(ex)
-
-
-import calendar, smtplib, ssl
-from email.message import EmailMessage
-from email.utils import formatdate, formataddr
-
-STATE = Path("data/moz_consultations.json")
-TODAY = datetime.now(ZoneInfo("Europe/Kyiv")).date()
-TITLE = "Моніторинг проєктів НПА МОЗ"
-PHARMA = r"лікарськ\w*\s+засоб|фармац|апте[кч]|реімбурсац|рецепт|клінічн\w+\s+(?:випробуван|досліджен)|медичн\w+\s+вироб|фармако|імунобіологіч|косметичн|програм\w* (?:медичних|державних) гарантій|належн\w+ виробнич\w+ практик|\b(?:gmp|gdp|gcp|ectd)\b"
 
 
 def sha(s):
@@ -484,9 +469,7 @@ def ua_date(value, base):
 def deadline(row):
     pub = date.fromisoformat(row["date"])
     text = clean(" ".join(row.get("terms", []))).lower()
-    pattern = (
-        r"\d{1,2}(?:[./]\d{1,2}[./]\d{4}|\s+(?:" + "|".join(months) + r")(?:\s+\d{4})?)"
-    )
+    pattern = r"\d{1,2}(?:[./]\d{1,2}[./]\d{4}|\s+(?:" + "|".join(months) + r")(?:\s+\d{4})?)"
     text = re.sub(
         r"\b((?:із|з)\s+\d{1,2}[./]\d{1,2}[./]\d{4})\s*(?:р\.?)?\s*[-–—]\s*(?=\d)",
         r"\1 до ",
@@ -531,7 +514,8 @@ def deadline(row):
 
 
 def normalize(r):
-    r["id"] = sha(r["url"])
+    if "id" not in r:
+        r["id"] = sha(r["url"])
     title = re.sub(
         r"^.*?\bпро[еє]кт(?:у|а)?\s+(?:про[еє]кт(?:у|а)?\s+)?",
         "Проєкт ",
@@ -548,9 +532,7 @@ def normalize(r):
         terms,
         re.I,
     )
-    r["contact"] = (
-        contact[1].strip() if contact else (department[0].strip() if department else "")
-    )
+    r["contact"] = contact[1].strip() if contact else (department[0].strip() if department else "")
     evidence = " ".join(r.get("submission_evidence", [])) or terms
     postal = re.search(
         r"(?:вул\.\s*[^,;]{2,45},?\s*\d+[а-яА-Я]?,\s*м\.\s*Київ,\s*\d{5}|(?:м\.\s*Київ,\s*\d{5}|\d{5},\s*м\.\s*Київ),\s*вул\.\s*[^,;\d]{2,45},?\s*\d+[а-яА-Я]?)",
@@ -597,19 +579,18 @@ def due(r, today):
     color = (
         "#68707a"
         if days < 0
-        else "#a22029" if days <= 3 else "#9a5500" if days <= 10 else "#146440"
+        else "#a22029"
+        if days <= 3
+        else "#9a5500"
+        if days <= 10
+        else "#146440"
     )
-    suffix = (
-        "дата минула" if days < 0 else "сьогодні" if days == 0 else f"ще {days} дн."
-    )
+    suffix = "дата минула" if days < 0 else "сьогодні" if days == 0 else f"ще {days} дн."
     caption = "Орієнтовно до" if r["estimated"] else "Пропозиції до"
-    return (
-        f'<b>{caption}</b><br><strong style="color:{color}">{fmt(dt)} — {suffix}</strong>'
-        + (
-            '<br><span style="color:#59636b">' + esc(r["term_label"]) + "</span>"
-            if r["estimated"]
-            else ""
-        )
+    return f'<b>{caption}</b><br><strong style="color:{color}">{fmt(dt)} — {suffix}</strong>' + (
+        '<br><span style="color:#59636b">' + esc(r["term_label"]) + "</span>"
+        if r["estimated"]
+        else ""
     )
 
 
@@ -672,12 +653,7 @@ def render(rows, start, end, today):
             )
         s.append("</tr></thead><tbody>")
     for r in rows:
-        when = (
-            "<b>Оприлюднено</b> "
-            + fmt(date.fromisoformat(r["date"]))
-            + "<br>"
-            + due(r, today)
-        )
+        when = "<b>Оприлюднено</b> " + fmt(date.fromisoformat(r["date"])) + "<br>" + due(r, today)
         title = "<strong>" + esc(r["name"]) + "</strong>"
         summ = r.get("summary", "")
         summary = (
@@ -694,27 +670,20 @@ def render(rows, start, end, today):
             contacts.append("<b>Адреса:</b> " + esc(r["postal"]))
         if r.get("emails"):
             contacts.append(
-                "<b>Email:</b><br>"
-                + "<br>".join(link("mailto:" + x, x) for x in r["emails"])
+                "<b>Email:</b><br>" + "<br>".join(link("mailto:" + x, x) for x in r["emails"])
             )
         if r.get("phones"):
             contacts.append("<b>Телефон:</b> " + esc(", ".join(r["phones"])))
-        method = "<b>Спосіб подання:</b> " + esc(
-            r.get("form") or "див. повідомлення МОЗ"
-        )
+        method = "<b>Спосіб подання:</b> " + esc(r.get("form") or "див. повідомлення МОЗ")
         sections = [title, when, method]
         if contacts:
             sections.append("<br>".join(contacts))
         sections.append(link(r["url"], "Сторінка МОЗ"))
-        info = "".join(
-            '<div style="margin:0 0 6px">' + part + "</div>" for part in sections
-        )
+        info = "".join('<div style="margin:0 0 6px">' + part + "</div>" for part in sections)
         extra = summary_note(r)
         if extra:
             summary += (
-                '<div style="font-size:12px;color:#59636b;margin-top:6px">'
-                + esc(extra)
-                + "</div>"
+                '<div style="font-size:12px;color:#59636b;margin-top:6px">' + esc(extra) + "</div>"
             )
         s.append("<tr>")
         for i, x in enumerate([info, summary]):
@@ -737,14 +706,11 @@ def render(rows, start, end, today):
 
 
 def addresses():
-    recipients = list(
+    return list(
         dict.fromkeys(
-            x.strip().lower()
-            for x in re.split("[,;]", os.getenv("EMAIL_TO", ""))
-            if x.strip()
+            x.strip().lower() for x in re.split("[,;]", os.getenv("EMAIL_TO", "")) if x.strip()
         )
     )
-    return recipients
 
 
 def load_history():
@@ -766,9 +732,7 @@ def load_history():
                 "last_successful_digest", ""
             )
             if uid not in ledger or stamp > ledger[uid]["sent_at"]:
-                ledger[uid] = dict(
-                    sent_at=stamp, published=old["cache"].get(uid, {}).get("date")
-                )
+                ledger[uid] = dict(sent_at=stamp, published=old["cache"].get(uid, {}).get("date"))
     for run in old["runs"].values():
         status = run["status"]
         if status == "sending":
@@ -782,9 +746,8 @@ def load_history():
                     sent_at=run.get("finished", ""),
                     published=old["cache"].get(uid, {}).get("date"),
                 )
-        if run.get("weekly", True) and not run.get("resend"):
-            scope = run.get("scope", "all")
-            ends[scope] = max(ends.get(scope, ""), run["period"][1])
+        if run.get("weekly", True) and not run.get("resend") and run.get("scope", "all") == "all":
+            ends["all"] = max(ends.get("all", ""), run["period"][1])
     print("Перехід на спільну історію. Публікацій", len(ledger))
     return dict(
         sent_projects=ledger,
@@ -805,14 +768,14 @@ def mail_settings():
     if (
         not recipients
         or not password
-        or any(
-            not re.fullmatch(r"[^<>\s,;@]+@[^<>\s,;@]+", x) for x in recipients + [user]
-        )
+        or any(not re.fullmatch(r"[^<>\s,;@]+@[^<>\s,;@]+", x) for x in recipients + [user])
     ):
         raise RuntimeError("Перевірте SMTP_USERNAME, SMTP_PASSWORD, EMAIL_TO")
     owner = os.getenv("EMAIL_OWNER", "").strip().lower()
     if owner:
-        if not re.fullmatch(r"[a-z0-9_+%-]+(?:\.[a-z0-9_+%-]+)*@[a-z0-9-]+(?:\.[a-z0-9-]+)+", owner):
+        if not re.fullmatch(
+            r"[a-z0-9_+%-]+(?:\.[a-z0-9_+%-]+)*@[a-z0-9-]+(?:\.[a-z0-9-]+)+", owner
+        ):
             raise RuntimeError("EMAIL_OWNER має містити одну корпоративну адресу без імені")
         if owner not in recipients:
             recipients.append(owner)
@@ -822,13 +785,9 @@ def mail_settings():
 
 
 def deliver(rows, content, left, right, settings, resend):
-    from email.utils import make_msgid
-
     user, host, port, sender, subject, password, recipients, owner = settings
     msg = EmailMessage()
-    msg["Subject"] = (
-        "[Повтор] " if resend else ""
-    ) + f"{subject} | {fmt(left)} – {fmt(right)}"
+    msg["Subject"] = ("[Повтор] " if resend else "") + f"{subject} | {fmt(left)} – {fmt(right)}"
     msg["From"] = formataddr((sender, user))
     # BCC recipients are supplied exclusively in the SMTP envelope.
     msg["To"] = owner or "undisclosed-recipients:;"
@@ -838,7 +797,7 @@ def deliver(rows, content, left, right, settings, resend):
     msg["Message-ID"] = make_msgid(domain=user.split("@")[-1])
     msg.set_content(
         "\n\n".join(
-            f'{fmt(date.fromisoformat(r["date"]))} {r["title"]}\n{r["url"]}\n{format_summary(r.get("summary") or r.get("blocked",""))} {summary_note(r)}'
+            f"{fmt(date.fromisoformat(r['date']))} {r['title']}\n{r['url']}\n{format_summary(r.get('summary') or r.get('blocked', ''))} {summary_note(r)}"
             for r in rows
         )
     )
@@ -871,14 +830,19 @@ def deliver(rows, content, left, right, settings, resend):
     if rejected:
         if owner in rejected:
             print("::warning::SMTP відхилив EMAIL_OWNER")
-        indices = [str(i) for i, addr in enumerate(recipients, 1)
-                   if addr in rejected and addr != owner]
+        indices = [
+            str(i) for i, addr in enumerate(recipients, 1) if addr in rejected and addr != owner
+        ]
         if indices:
             print(
                 "::warning::Відхилені позиції у списку EMAIL_TO після видалення дублів",
                 ", ".join(indices),
             )
     return accepted, len(rejected)
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def persist(state):
@@ -895,7 +859,7 @@ def persist(state):
             subprocess.run(["git", *args], check=True)
 
         git("add", "--", str(STATE))
-        if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode:
+        if subprocess.run(["git", "diff", "--cached", "--quiet"], check=False).returncode:
             git("commit", "-qm", "МОЗ • громадське обговорення")
         git("push", "origin", "HEAD:refs/heads/" + os.environ["HISTORY_BRANCH"])
 
@@ -907,7 +871,8 @@ def process(r, state, budget, live):
     if not live:
         r["blocked"] = "Аналіз вимкнено для цього запуску."
         return
-    if budget["calls"] >= budget["limit"] and not state["cache"].get(r["id"]):
+    cached = state["cache"].get(r["id"], {})
+    if budget["calls"] >= budget["limit"] and not cached:
         r["blocked"] = "Ліміт запитів вичерпано або Gemini недоступна."
         return
     download(r, selected)
@@ -918,32 +883,26 @@ def process(r, state, budget, live):
             omitted.append(f["label"] + " (" + str(f["pages"]) + " с.)")
             (OUT / f["path"]).unlink(missing_ok=True)
             f.pop("path", None)
-    selected = [f for f in selected if f["selected"]]
-    r["selected_labels"] = [f["label"] for f in selected]
     if omitted:
-        r["note"] = (
-            "Через обсяг понад 50 сторінок пропущено " + ", ".join(omitted) + "."
-        )
-    if not any(f["role"] in ("act", "table") for f in selected):
-        r["blocked"] = (
-            "Для резюме бракує проєкту акта або порівняльної таблиці в межах ліміту."
-        )
+        selected = [f for f in selected if f["selected"]]
+        r["selected_labels"] = [f["label"] for f in selected]
+        r["note"] = "Через обсяг понад 50 сторінок пропущено " + ", ".join(omitted) + "."
+    roles = {f["role"] for f in selected}
+    if roles.isdisjoint({"act", "table"}):
+        r["blocked"] = "Для резюме бракує проєкту акта або порівняльної таблиці в межах ліміту."
         return
     if any(f.get("error") or not f.get("pages") for f in selected):
         r["blocked"] = "Неповний комплект PDF. Див. матеріали МОЗ."
         return
-    if any(f["role"] == "table" for f in selected):
+    if "table" in roles:
         r["basis"] = (
             "За порівняльною таблицею та проєктом акта."
-            if any(f["role"] == "act" for f in selected)
+            if "act" in roles
             else "Лише за порівняльною таблицею."
         )
-    elif omitted and all(f["role"] == "act" for f in selected):
+    elif omitted and roles == {"act"}:
         r["basis"] = "Лише за текстом проєкту акта."
-    fingerprint = sha(
-        json.dumps([MODEL, PROMPT, [(d["role"], d["sha256"]) for d in selected]])
-    )
-    cached = state["cache"].get(r["id"], {})
+    fingerprint = sha(json.dumps([MODEL, PROMPT, [(d["role"], d["sha256"]) for d in selected]]))
     if cached.get("hash") == fingerprint and cached.get("summary"):
         r.update(summary=cached["summary"], cached=True)
         return
@@ -956,7 +915,6 @@ def process(r, state, budget, live):
 
 def main():
     mode = os.getenv("MODE", "preview")
-    scope = os.getenv("SCOPE", "all")
     live = os.getenv("USE_GEMINI", "false").lower() == "true"
     a, b = os.getenv("DATE_FROM", "").strip(), os.getenv("DATE_TO", "").strip()
     start, end = period(TODAY, a, b)
@@ -965,12 +923,7 @@ def main():
     sending = mode in ("send", "resend")
     calls = int(os.getenv("MAX_CALLS", "12"))
     cap = int(os.getenv("MAX_PAGES", "200"))
-    if (
-        mode not in ("send", "preview", "resend")
-        or scope not in ("all", "pharma")
-        or not 1 <= calls <= 50
-        or not 1 <= cap <= 1000
-    ):
+    if mode not in ("send", "preview", "resend") or not 1 <= calls <= 50 or not 1 <= cap <= 1000:
         raise ValueError("Перевірте параметри")
     if live and not os.getenv("GEMINI_API_KEY", "").strip():
         raise RuntimeError("Потрібен GEMINI_API_KEY або вимкніть use_gemini")
@@ -978,11 +931,10 @@ def main():
     budget = dict(limit=calls, remaining=cap, calls=0)
     state = load_history()
     ledger = state["sent_projects"]
-    oldcache = sha(json.dumps(state["cache"], sort_keys=True))
     OUT.mkdir(exist_ok=True)
     if not a:
         start -= timedelta(days=7)
-        last = state["weekly_end"].get(scope)
+        last = state["weekly_end"].get("all")
         if last:
             start = min(start, date.fromisoformat(last) + timedelta(days=1))
     print("Спільна історія. Записів", len(ledger))
@@ -991,7 +943,7 @@ def main():
     for r in rows:
         if r["kind"] != "project":
             continue
-        uid = sha(r["url"])
+        uid = r["id"] = sha(r["url"])
         if mode == "send" and uid in ledger:
             r["skipped"] = ledger[uid].get("status", "sent")
             if r["skipped"] == "unconfirmed":
@@ -1006,28 +958,17 @@ def main():
             r["error"] = str(ex)
             r["blocked"] = "Не вдалося отримати картку МОЗ."
         normalize(r)
-        if (
-            scope == "pharma"
-            and not r.get("error")
-            and not re.search(PHARMA, r["name"] + " " + r.get("text", ""), re.I)
-        ):
-            r["out_of_scope"] = True
-            continue
         projects.append(r)
         if not r.get("blocked"):
             try:
                 process(r, state, budget, live)
             except Exception as ex:
-                r["error"] = (
-                    type(ex).__name__ if not isinstance(ex, RuntimeError) else str(ex)
-                )
+                r["error"] = type(ex).__name__ if not isinstance(ex, RuntimeError) else str(ex)
                 r["blocked"] = "Резюме недоступне. Див. матеріали МОЗ."
         if r.get("blocked") and live:
             print("::warning::", r["date"], r["blocked"], r.get("error", ""))
     projects.sort(key=lambda r: r["date"], reverse=True)
-    (OUT / "manifest.json").write_text(
-        json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    write_json(OUT / "manifest.json", rows)
     content = render(projects, start, end, TODAY)
     (OUT / "digest.html").write_text(content, encoding="utf-8")
     print("Пропущено за історією", sum("skipped" in r for r in rows))
@@ -1048,31 +989,19 @@ def main():
             for r in projects
         ],
     )
-    (OUT / "usage.json").write_text(
-        json.dumps(usage, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    write_json(OUT / "usage.json", usage)
+    summaries = sum(bool(r.get("summary")) for r in projects)
     print(
-        start,
-        end,
-        "публікацій",
-        len(rows),
-        "проєктів у дайджесті",
-        len(projects),
-        "викликів Gemini",
-        budget["calls"],
-        "резюме",
-        sum(bool(r.get("summary")) for r in projects),
+        f"{start} – {end} | публікацій {len(rows)} | проєктів у дайджесті {len(projects)} | викликів Gemini {budget['calls']} | резюме {summaries}"
     )
     if not sending:
-        if oldcache != sha(json.dumps(state["cache"], sort_keys=True)):
+        if any(r.get("summary") and not r.get("cached") for r in projects):
             persist(state)
         return
     if not projects:
         return
-    accepted, refused = deliver(
-        projects, content, start, end, settings, mode == "resend"
-    )
-    stamp = datetime.now(ZoneInfo("Europe/Kyiv")).isoformat()
+    accepted, refused = deliver(projects, content, start, end, settings, mode == "resend")
+    stamp = datetime.now(KYIV).isoformat()
     state["last_delivery"] = dict(
         sent_at=stamp, accepted=accepted, refused=refused, period=[str(start), str(end)]
     )
@@ -1084,7 +1013,7 @@ def main():
     if not refused:
         state["last_successful_digest"] = stamp
         if not a and mode == "send":
-            state["weekly_end"][scope] = str(end)
+            state["weekly_end"]["all"] = str(end)
     try:
         persist(state)
     except Exception:
