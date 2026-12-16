@@ -142,8 +142,12 @@ def read_card(r):
             a.append(" " + addresses)
     blocks = [clean(x.get_text(" ", strip=True)) for x in b.select("p,li")]
     text = clean(b.get_text(" ", strip=True))
+    if not text and not files:
+        raise ValueError("Порожня картка МОЗ")
     if len(text) < 80:
-        raise ValueError("Неповне оголошення")
+        r["files"] = [dict(label=l, url=u) for u, l in files.items()]
+        document_issue(r, "Неповне оголошення")
+        return
     if r["title"].endswith(("...", "…")):
         m = re.search(
             r"«Про .{10,550}?»(?=\s*(?:Міністерств|Проєкт|З метою|Розроб|Відповідно|\(далі|$))",
@@ -253,6 +257,11 @@ def role(f):
     return "unknown"
 
 
+def document_issue(row, reason):
+    """Лише підтверджена проблема структури документа дозволяє лист без резюме."""
+    row.update(blocked=reason, document_issue=True)
+
+
 def plan(r):
     docs = r.get("files", [])
     for f in docs:
@@ -265,13 +274,13 @@ def plan(r):
     selected = [f for kind in roles for f in docs if f["role"] == kind]
     r["selected_labels"] = [f["label"] for f in selected]
     if not any(f["role"] == "act" for f in selected):
-        r["blocked"] = "Не ідентифіковано проєкт акта"
+        document_issue(r, "Не ідентифіковано проєкт акта")
     elif any(not urlsplit(f["url"]).path.lower().endswith(".pdf") for f in selected):
-        r["blocked"] = "Серед вибраних документів є файл іншого формату"
+        document_issue(r, "Серед вибраних документів є файл іншого формату")
     elif not is_table and any(f["role"] == "unknown" for f in docs):
-        r["blocked"] = "Невизначений тип вкладення"
+        document_issue(r, "Невизначений тип вкладення")
     elif not is_table and len(selected) == 1 and re.search("внесення змін", r["title"], re.I):
-        r["blocked"] = "Немає таблиці або окремого тексту змін"
+        document_issue(r, "Немає таблиці або окремого тексту змін")
     return selected
 
 
@@ -630,6 +639,12 @@ def valid_summary(value):
     return isinstance(value, str) and any(ch.isalnum() for ch in format_summary(value))
 
 
+def digest_summary(row):
+    if row.get("document_issue"):
+        return "Автоматичний аналіз недоступний. Див. матеріали на сторінці МОЗ."
+    return row.get("summary") or row.get("blocked") or "Резюме недоступне."
+
+
 def summary_note(row):
     if not row.get("note"):
         return ""
@@ -662,9 +677,9 @@ def render(rows, start, end, today):
         summ = r.get("summary", "")
         summary = (
             format_summary(summ, html=True)
-            if summ
+            if valid_summary(summ) and not r.get("blocked")
             else '<span style="color:#626970">'
-            + esc(r.get("blocked") or "Резюме недоступне. Див. матеріали МОЗ.")
+            + esc(digest_summary(r))
             + "</span>"
         )
         contacts = []
@@ -801,7 +816,7 @@ def deliver(rows, content, left, right, settings, resend):
     msg["Message-ID"] = make_msgid(domain=user.split("@")[-1])
     msg.set_content(
         "\n\n".join(
-            f"{fmt(date.fromisoformat(r['date']))} {r['title']}\n{r['url']}\n{format_summary(r.get('summary') or r.get('blocked', ''))} {summary_note(r)}"
+            f"{fmt(date.fromisoformat(r['date']))} {r['title']}\n{r['url']}\n{format_summary(digest_summary(r))} {summary_note(r)}"
             for r in rows
         )
     )
@@ -891,12 +906,13 @@ def process(r, state, budget, live):
         selected = [f for f in selected if f["selected"]]
         r["selected_labels"] = [f["label"] for f in selected]
         r["note"] = "Через обсяг понад 50 сторінок пропущено " + ", ".join(omitted) + "."
-    roles = {f["role"] for f in selected}
-    if roles.isdisjoint({"act", "table"}):
-        r["blocked"] = "Для резюме бракує проєкту акта або порівняльної таблиці в межах ліміту."
-        return
+    # Помилка завантаження має пріоритет над обмеженням розміру окремого PDF.
     if any(f.get("error") or not f.get("pages") for f in selected):
         r["blocked"] = "Неповний комплект PDF. Див. матеріали МОЗ."
+        return
+    roles = {f["role"] for f in selected}
+    if roles.isdisjoint({"act", "table"}):
+        document_issue(r, "Для резюме бракує проєкту акта або порівняльної таблиці в межах ліміту.")
         return
     if "table" in roles:
         r["basis"] = (
@@ -981,12 +997,16 @@ def main():
     (OUT / "digest.html").write_text(content, encoding="utf-8")
     print("Пропущено за історією", sum("skipped" in r for r in rows))
     missing = [r for r in projects if r.get("blocked") or not valid_summary(r.get("summary"))]
+    # Невідома причина завжди блокує розсилку, як і помилки Gemini та мережі.
+    blockers = [r for r in missing if not r.get("document_issue") or r.get("error")]
     ready = len(projects) - len(missing)
     reused = sum(bool(r.get("cached")) for r in projects)
     usage = dict(
         projects=len(projects),
         summaries_ready=ready,
         summaries_missing=len(missing),
+        delivery_blockers=len(blockers),
+        document_issues=len(missing) - len(blockers),
         cache_hits=reused,
         model=MODEL,
         calls=budget["calls"],
@@ -999,6 +1019,7 @@ def main():
                 files=r.get("selected_labels", []),
                 error=r.get("error"),
                 blocked=r.get("blocked"),
+                document_issue=bool(r.get("document_issue")),
                 note=r.get("note"),
             )
             for r in projects
@@ -1022,17 +1043,20 @@ def main():
         save_cache()
         return
 
-    if missing:
+    if blockers:
         print("Лист не надіслано. Історія відправлень не змінена.")
-        for row in missing:
+        for row in blockers:
             print("Бракує резюме", row["date"], row["title"], row["url"], row.get("blocked", ""))
         save_cache()
         raise RuntimeError(
-            f"Неповний дайджест. Бракує {len(missing)} резюме. "
+            f"Неповний дайджест. Технічних блокувань: {len(blockers)}. "
             f"Перевірте usage.json і повторіть {mode} за {start} – {end}."
         )
 
-    # Повний випуск зберігаємо разом з історією одним комітом після SMTP.
+    if missing:
+        print(f"::warning::Через особливості документів без резюме надійде {len(missing)} із {len(projects)} проєктів.")
+
+    # Після SMTP записуємо всі надіслані проєкти, включно з тими, що без резюме.
     try:
         accepted, refused = deliver(projects, content, start, end, settings, mode == "resend")
     except Exception:
