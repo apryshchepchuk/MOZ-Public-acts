@@ -709,6 +709,16 @@ def deadline(row):
         return dt, "До " + explicit[0], str(dt.year) not in explicit[0]
     if "робоч" in text:
         return None, "Строк у робочих днях", False
+    # «Становить місяць» і «протягом місяця» означають один календарний місяць.
+    text = re.sub(
+        r"\b(протягом|упродовж|впродовж)\s+(?:календарного\s+)?місяця\b",
+        r"\1 1 місяць", text,
+    )
+    text = re.sub(
+        r"(\b(?:становить|складає|триває|терміном на|строком на)\s+|[–—:]\s*)"
+        r"(?:календарний\s+)?місяць\b",
+        r"\g<1>1 місяць", text,
+    )
     durations = re.findall(
         r"\b(\d{1,3}|одного|один)(?:-ти)?\s+(?:календарних\s+)?(днів|дні|день|місяця|місяці|місяць|місяців)\b",
         text,
@@ -772,7 +782,16 @@ def normalize(r):
     channels = []
     if postal or re.search("письмов", terms, re.I):
         channels.append("письмово")
-    if re.search("електронн.*(?:форм|вигляд|пошт)", terms, re.I):
+    # Шукаємо e-mail у вказівках для подання, включно з окремим абзацом адрес.
+    submission = " ".join(
+        re.split(r"контактна особа|для довідок|для консультацій", part, flags=re.I)[0]
+        for part in [terms, *r.get("submission_evidence", [])]
+    )
+    email_label = r"\b[eе]\s*[-‐‑–—]?\s*mail\b"
+    if (
+        re.search("електронн.*(?:форм|вигляд|пошт)", terms, re.I)
+        or re.search(email_label, submission, re.I)
+    ):
         channels.append("електронно")
     form = " або ".join(channels)
     if "порівняльної таблиці" in terms.lower():
