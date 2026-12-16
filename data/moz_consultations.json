@@ -19,8 +19,10 @@
       "url": "https://moz.gov.ua/uk/gromadske-obgovorennya-proyektu-postanovi-kabinetu-ministriv-ukrayini-pro-vnesennya-zmin-do-deyakih-postanov-kabinetu-ministriv-ukrayini-shodo-realizaciyi-likarskih-zasobiv-i-medichnih-virobiv-vartist-yakih-pidlyagaye-reimbursaciyi"
     }
   },
+  "last_successful_digest": "2026-12-16T08:12:04.693187+02:00",
   "runs": {
     "9ea680b76259529cf7e2eb8e68ef8dafb4f9a5905d3e53beb4829b4552a6b796": {
+      "finished": "2026-12-16T08:12:04.693151+02:00",
       "ids": [
         "30fc8011c7e31d211e8fc631dd1f2da8ad984305b77b087da9e41aa20805a1db",
         "38ca0795c1ae363b84e17ac7d7c89320b2d72dd6a43035dce08df52c7b858679",
@@ -34,10 +36,16 @@
       ],
       "recipient": "9350461e8a04541e89eaa9004850831355b737d2ab5ef8e07d6909aba649cbfb",
       "started": "2026-12-16T08:12:02.686869+02:00",
-      "status": "sending"
+      "status": "sent"
     }
   },
   "sent": {
-    "9350461e8a04541e89eaa9004850831355b737d2ab5ef8e07d6909aba649cbfb": {}
+    "9350461e8a04541e89eaa9004850831355b737d2ab5ef8e07d6909aba649cbfb": {
+      "30fc8011c7e31d211e8fc631dd1f2da8ad984305b77b087da9e41aa20805a1db": "9ea680b76259529cf7e2eb8e68ef8dafb4f9a5905d3e53beb4829b4552a6b796",
+      "38ca0795c1ae363b84e17ac7d7c89320b2d72dd6a43035dce08df52c7b858679": "9ea680b76259529cf7e2eb8e68ef8dafb4f9a5905d3e53beb4829b4552a6b796",
+      "78313de398ee2a5641e875dd03fc404a96404ac285cc5a502c7202fdb57caf1b": "9ea680b76259529cf7e2eb8e68ef8dafb4f9a5905d3e53beb4829b4552a6b796",
+      "b9355c880cdeb7ce00d4d0507a1e281d41432263f3d221000bb11ccf499b2dc5": "9ea680b76259529cf7e2eb8e68ef8dafb4f9a5905d3e53beb4829b4552a6b796",
+      "bf88a49b16f3d3dec9d7e5afbec3db55f2c88eee9035e110ca4d428d25d26dfe": "9ea680b76259529cf7e2eb8e68ef8dafb4f9a5905d3e53beb4829b4552a6b796"
+    }
   }
 }
