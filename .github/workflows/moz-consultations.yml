@@ -3,13 +3,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'preview — перегляд, send — надіслати підписникам'
+        description: 'preview — перегляд, send — нові, resend — повтор за заданими датами'
         type: choice
-        options: [preview, send]
+        options: [preview, send, resend]
         default: preview
         required: true
       date_from:
-        description: 'Від YYYY-MM-DD. Обидва поля порожні — попередній тиждень'
+        description: 'Від YYYY-MM-DD. Обидва поля порожні — 14 днів до минулої неділі включно'
         type: string
       date_to:
         description: 'До YYYY-MM-DD включно'
@@ -70,7 +70,7 @@ jobs:
           EMAIL_SUBJECT_PREFIX: ${{ vars.EMAIL_SUBJECT_PREFIX }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: moz-consultations
