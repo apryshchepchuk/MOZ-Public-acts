@@ -602,7 +602,7 @@ def due(r, today):
     suffix = (
         "дата минула" if days < 0 else "сьогодні" if days == 0 else f"ще {days} дн."
     )
-    caption = "Орієнтовно до" if r["estimated"] else "Пропозиції до"
+    caption = "Термін подання пропозицій орієнтовно до" if r["estimated"] else "Пропозиції до"
     return (
         f'<b>{caption}</b><br><strong style="color:{color}">{fmt(dt)} — {suffix}</strong>'
         + (
