@@ -387,7 +387,7 @@ def analyze(r, selected, live, budget):
     answer = "\n".join(
         x.get("text", "") for x in c.get("content", {}).get("parts", []) if not x.get("thought")
     ).strip()
-    if c.get("finishReason") != "STOP" or not answer:
+    if c.get("finishReason") != "STOP" or not valid_summary(answer):
         raise ValueError("Gemini не повернув повного висновку")
     r["summary"] = answer
     if len(answer) > 1800:
@@ -624,6 +624,10 @@ def format_summary(value, *, html=False):
             line = '<p style="margin:0 0 6px">' + line + "</p>"
         lines.append(line)
     return ("" if html else "\n").join(lines)
+
+
+def valid_summary(value):
+    return isinstance(value, str) and any(ch.isalnum() for ch in format_summary(value))
 
 
 def summary_note(row):
@@ -903,7 +907,7 @@ def process(r, state, budget, live):
     elif omitted and roles == {"act"}:
         r["basis"] = "Лише за текстом проєкту акта."
     fingerprint = sha(json.dumps([MODEL, PROMPT, [(d["role"], d["sha256"]) for d in selected]]))
-    if cached.get("hash") == fingerprint and cached.get("summary"):
+    if cached.get("hash") == fingerprint and valid_summary(cached.get("summary")):
         r.update(summary=cached["summary"], cached=True)
         return
     analyze(r, selected, live, budget)
@@ -925,8 +929,10 @@ def main():
     cap = int(os.getenv("MAX_PAGES", "200"))
     if mode not in ("send", "preview", "resend") or not 1 <= calls <= 50 or not 1 <= cap <= 1000:
         raise ValueError("Перевірте параметри")
+    if sending and not live:
+        raise RuntimeError("Для send і resend увімкніть use_gemini. Без Gemini доступний лише preview.")
     if live and not os.getenv("GEMINI_API_KEY", "").strip():
-        raise RuntimeError("Потрібен GEMINI_API_KEY або вимкніть use_gemini")
+        raise RuntimeError("Для аналізу потрібен GEMINI_API_KEY.")
     settings = mail_settings() if sending else None
     budget = dict(limit=calls, remaining=cap, calls=0)
     state = load_history()
@@ -965,6 +971,8 @@ def main():
             except Exception as ex:
                 r["error"] = type(ex).__name__ if not isinstance(ex, RuntimeError) else str(ex)
                 r["blocked"] = "Резюме недоступне. Див. матеріали МОЗ."
+        if not valid_summary(r.get("summary")):
+            r.setdefault("blocked", "Відсутнє резюме після обробки.")
         if r.get("blocked") and live:
             print("::warning::", r["date"], r["blocked"], r.get("error", ""))
     projects.sort(key=lambda r: r["date"], reverse=True)
@@ -972,7 +980,14 @@ def main():
     content = render(projects, start, end, TODAY)
     (OUT / "digest.html").write_text(content, encoding="utf-8")
     print("Пропущено за історією", sum("skipped" in r for r in rows))
+    missing = [r for r in projects if r.get("blocked") or not valid_summary(r.get("summary"))]
+    ready = len(projects) - len(missing)
+    reused = sum(bool(r.get("cached")) for r in projects)
     usage = dict(
+        projects=len(projects),
+        summaries_ready=ready,
+        summaries_missing=len(missing),
+        cache_hits=reused,
         model=MODEL,
         calls=budget["calls"],
         pages_attempted=cap - budget["remaining"],
@@ -990,17 +1005,39 @@ def main():
         ],
     )
     write_json(OUT / "usage.json", usage)
-    summaries = sum(bool(r.get("summary")) for r in projects)
-    print(
-        f"{start} – {end} | публікацій {len(rows)} | проєктів у дайджесті {len(projects)} | викликів Gemini {budget['calls']} | резюме {summaries}"
-    )
-    if not sending:
-        if any(r.get("summary") and not r.get("cached") for r in projects):
-            persist(state)
-        return
+    print(f"{start} – {end} | публікацій {len(rows)} | проєктів у дайджесті {len(projects)}")
+    print(f"Резюме готові {ready}/{len(projects)} | бракує {len(missing)} | з кешу {reused} | викликів Gemini {budget['calls']}")
     if not projects:
+        print("Проєктів для дайджесту немає. Лист не надсилали.")
         return
-    accepted, refused = deliver(projects, content, start, end, settings, mode == "resend")
+
+    def save_cache():
+        if ready > reused:
+            persist(state)
+            print("Нових резюме збережено в кеші", ready - reused)
+        else:
+            print("Нових резюме для кешу немає.")
+
+    if not sending:
+        save_cache()
+        return
+
+    if missing:
+        print("Лист не надіслано. Історія відправлень не змінена.")
+        for row in missing:
+            print("Бракує резюме", row["date"], row["title"], row["url"], row.get("blocked", ""))
+        save_cache()
+        raise RuntimeError(
+            f"Неповний дайджест. Бракує {len(missing)} резюме. "
+            f"Перевірте usage.json і повторіть {mode} за {start} – {end}."
+        )
+
+    # Повний випуск зберігаємо разом з історією одним комітом після SMTP.
+    try:
+        accepted, refused = deliver(projects, content, start, end, settings, mode == "resend")
+    except Exception:
+        save_cache()
+        raise
     stamp = datetime.now(KYIV).isoformat()
     state["last_delivery"] = dict(
         sent_at=stamp, accepted=accepted, refused=refused, period=[str(start), str(end)]
