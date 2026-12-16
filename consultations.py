@@ -38,7 +38,7 @@ def clean(x):
     return " ".join(x.split())
 
 
-def get(url):
+def get(url, metadata=None):
     if urlsplit(url).netloc != "moz.gov.ua" or not url.startswith("https://"):
         raise ValueError("Стороння адреса")
     for attempt in range(3):
@@ -55,6 +55,14 @@ def get(url):
             continue
         print(r.status_code, len(r.content), url[:110], flush=True)
         if r.status_code == 200:
+            if metadata is not None:
+                metadata.pop("last_modified", None)
+                try:
+                    modified = parsedate_to_datetime(r.headers.get("Last-Modified", ""))
+                    if modified.tzinfo is not None:
+                        metadata["last_modified"] = modified.astimezone(ZoneInfo("UTC")).isoformat()
+                except (TypeError, ValueError, OverflowError, IndexError):
+                    pass
             return r.content
         if not 500 <= r.status_code < 600 or attempt == 2:
             raise RuntimeError("HTTP " + str(r.status_code))
@@ -65,6 +73,17 @@ def html(url):
     if doc.select_one("#challenge-form") or "Just a moment" in str(doc.title):
         raise RuntimeError("Перевірка доступу")
     return doc
+
+
+def publication_kind(title):
+    s = clean(title).casefold().lstrip(" «„\"–—-")
+    if re.match(r"^(?:звіт\b|довідка\b|інформація про результати\b|повідомлення про результати\b)", s):
+        return "report"
+    if re.search("про[еє]кт", s):
+        return "project"
+    if re.match(r"^(?:про затвердження|про внесення змін|деякі питання)\b", s):
+        return "candidate"
+    return "other"
 
 
 def catalog(start, end):
@@ -89,13 +108,7 @@ def catalog(start, end):
                 continue
             href = urljoin(url, a["href"].strip())
             title = clean(a.get_text(" ", strip=True))
-            kind = (
-                "report"
-                if re.match(r"^\W*звіт\b", title, re.I)
-                else "project"
-                if re.search("про[еє]кт", title, re.I)
-                else "other"
-            )
+            kind = publication_kind(title)
             rows[href] = dict(date=str(dt), title=title, url=href, kind=kind)
         if min(days) < start:
             break
@@ -239,6 +252,9 @@ def role(f):
         label + " " + name,
     ):
         return "excluded"
+    if any(re.match(r"^(?:\d+ )?(?:звіт (?:про|за)|інформація про результати)\b", t)
+           for t in (label, name)):
+        return "excluded"
     for t in (label, name):
         if re.search(r"порівняльн\w* таблиц", t):
             return "table"
@@ -250,7 +266,7 @@ def role(f):
         if re.match(r"^(?:\d+ )?(?:про[еє]кт )?змін(?:и)?\b", t):
             return "changes"
         if re.match(
-            r"^(?:\d+ )?(?:про[еє]кт )?(?:поряд|положен|правил|протокол|стандарт|норм|державн\w* санітар|вимог|методик|інструкц|регламент|критері|додат|форм[аиу]|перелік|довідник|нова редакц)",
+            r"^(?:\d+ )?(?:про[еє]кт )?(?:поряд|положен|правил|протокол|стандарт|норм|державн\w* санітар|вимог|методик|інструкц|регламент|критері|додат|форм[аиу]|перелік|довідник|нова редакц|операційн\w* план|план (?:заходів|реалізації)|граничн\w* норматив|медико санітар\w* норматив|(?:загальн|спеціальн)\w* критері|склад\b|структур|кпмд\b|клінічн\w* протокол|умови\b|методолог|технічн\w* регламент|стратегі|концепці|програм)",
             t,
         ):
             return "annex"
@@ -262,9 +278,193 @@ def document_issue(row, reason):
     row.update(blocked=reason, document_issue=True)
 
 
+REVISION = re.compile(r"\b(?:доо+пр(?:ац\w*)?|оновлен\w*|уточнен\w*)\b", re.I)
+REV_DATE = re.compile(r"(?<!\d)(\d{1,2})[./-](\d{1,2})[./-](20\d\d|\d\d)(?!\d)")
+
+
+def revision_info(f):
+    """Зберігаємо предмет документа та номер додатка. Позиція посилання не є датою."""
+    label = clean(f["label"]).casefold()
+    name = unquote(urlsplit(f["url"]).path.rsplit("/", 1)[-1]).casefold()
+    name = re.sub(r"\.\w+$", "", name).replace("_", " ")
+    marker = REVISION.search(label) or REVISION.search(name)
+    stamp = ""
+    # Дата з назви файла враховується тільки як кінцевий суфікс.
+    for source in (label, name):
+        m = REVISION.search(source)
+        tail = source[m.end():] if m else source
+        for match in REV_DATE.finditer(tail):
+            if not m and (source == label or not re.fullmatch(r"[\s-]*(?:\(\d+\))?", tail[match.end():])):
+                continue
+            day, month, year = map(int, match.groups())
+            try:
+                stamp = date(year if year >= 2000 else year + 2000, month, day).isoformat()
+            except ValueError:
+                continue
+            break
+        if stamp:
+            break
+    key = REVISION.sub("", label)
+    key = re.sub(r"станом на|від(?=\s+\d{1,2}[.])", "", key) if marker else key
+    if marker or stamp:
+        key = REV_DATE.sub("", key)
+    key = clean(re.sub(r"[\W_]+", " ", key)).replace("проект", "проєкт")
+    if key in ("перелік", "перелік платних послуг", "перелік безоплатних послуг"):
+        if "безопл" in key + " " + name:
+            key = "перелік безоплатних послуг"
+        elif "платних" in key + " " + name:
+            key = "перелік платних послуг"
+    f.update(group=key, revised=bool(marker), revision_date=stamp)
+    return f["role"], key
+
+
+def latest_files(files):
+    groups = {}
+    for f in files:
+        groups.setdefault(revision_info(f), []).append(f)
+    # Дату в назві окремого PDF звіряємо з датою доопрацювання акта.
+    act_dates = {f["revision_date"] for f in files
+                 if f["role"] == "act" and f["revised"] and f["revision_date"]}
+    for group in groups.values():
+        # Без дати не ранжуємо кілька доопрацьованих версій.
+        marked = [f for f in group if f["revised"]]
+        if not marked and len(act_dates) == 1:
+            marked = [f for f in group if f["revision_date"] in act_dates]
+        eligible = marked or group
+        dates = [f["revision_date"] for f in eligible]
+        if all(dates):
+            latest = max(dates)
+            eligible = [f for f in eligible if f["revision_date"] == latest]
+        for f in group:
+            if f not in eligible:
+                f.update(selected=False, skip_reason="older_revision")
+                print("Пропущено попередню редакцію", f["label"])
+    return [f for f in files if f.get("skip_reason") != "older_revision"]
+
+
+def note(row, message):
+    row["note"] = clean(row.get("note", "") + " " + message)
+
+
+def repeated_sets(files):
+    """Порівнюємо цілі комплекти з однаковим складом, у порядку публікації."""
+    ordered = sorted(files, key=lambda f: f["position"])
+    blocks = []
+    for f in ordered:
+        if f["role"] == "act":
+            blocks.append([])
+        if not blocks:
+            return []
+        blocks[-1].append(f)
+    if len(blocks) < 2:
+        return []
+    def keys(block):
+        return sorted((f["role"], f["group"]) for f in block)
+    first = keys(blocks[0])
+    if len(set(first)) != len(first) or any(keys(b) != first for b in blocks[1:]):
+        return []
+    return blocks
+
+
+def preferred_block(blocks):
+    # Спочатку враховуємо позначки МОЗ, потім час зміни файлів на сервері.
+    marked = [b for b in blocks if b[0]["revised"]]
+    candidates = marked or blocks
+    if len(candidates) == 1:
+        return candidates[0], "revision_label"
+    dates = [b[0]["revision_date"] for b in candidates]
+    if all(dates):
+        candidates = [b for b in candidates if b[0]["revision_date"] == max(dates)]
+        if len(candidates) == 1:
+            return candidates[0], "revision_date"
+    for b in candidates:
+        stamps = [f.get("last_modified") for f in b]
+        others = [f.get("last_modified") for a in candidates if a is not b for f in a]
+        if all(stamps) and all(others) and min(stamps) > max(others):
+            return b, "last_modified"
+    # За відсутності повних метаданих звіряємо час основних актів.
+    stamps = [b[0].get("last_modified") for b in candidates]
+    if all(stamps) and stamps.count(max(stamps)) == 1:
+        return candidates[stamps.index(max(stamps))], "act_last_modified"
+    return candidates[-1], "page_order"
+
+
+def select_version(row, files):
+    blocks = repeated_sets(files)
+    if not blocks:
+        # Один повторюваний документ серед спільних для всіх редакцій файлів.
+        groups = {}
+        for f in files:
+            groups.setdefault((f["role"], f["group"]), []).append(f)
+        repeats = [g for g in groups.values() if len(g) > 1]
+        if len(repeats) != 1 or sum(f["role"] == "act" for f in files) > 1:
+            return files
+        group = repeats[0]
+        # Різні безіменні переліки можуть бути окремими документами.
+        if group[0]["group"] in ("перелік", "додаток", "форма", "положення"):
+            return files
+        blocks = [[f] for f in sorted(group, key=lambda f: f["position"])]
+    winner, reason = preferred_block(blocks)
+    keep = {f["position"] for f in winner}
+    hashes = {f["sha256"] for f in winner}
+    for block in blocks:
+        if block is winner:
+            continue
+        for f in block:
+            f.update(selected=False, skip_reason=(
+                "duplicate_pdf" if f["sha256"] in hashes else "other_version"
+            ))
+            (OUT / f["path"]).unlink(missing_ok=True)
+            f.pop("path", None)
+    row["version_selection"] = dict(method=reason, positions=sorted(keep))
+    print("Відбір редакції", row["url"], reason, sorted(keep))
+    if reason == "page_order" and any(f["sha256"] not in hashes for b in blocks for f in b):
+        row["version_note"] = "Дату редакції не встановлено. Для аналізу обрано нижчий у переліку МОЗ комплект документів." if len(winner) > 1 else "Дату редакції не встановлено. Обрано останній з однойменних файлів у переліку МОЗ."
+    return [f for f in files if f["selected"]]
+
+
+def unique_files(row, files):
+    hashes = {}
+    for f in files:
+        existing = hashes.get(f["sha256"])
+        if existing:
+            f.update(selected=False, skip_reason="duplicate_pdf", duplicate_of=existing["url"])
+            (OUT / f["path"]).unlink(missing_ok=True)
+            f.pop("path", None)
+            print("Дублікат PDF", f["label"], f["sha256"][:12])
+        else:
+            hashes[f["sha256"]] = f
+    unique = list(hashes.values())
+    row["selected_labels"] = [f["label"] for f in unique]
+    groups = [(f["role"], f["group"]) for f in unique]
+    if len(set(groups)) != len(groups):
+        row["ambiguous"] = True
+        document_issue(row, "Неможливо визначити актуальну редакцію документа.")
+    return unique
+
+
+def check_act(row, files):
+    """Виявляємо відсилання до відсутнього документа в окремому проєкті акта."""
+    if len(files) != 1 or files[0]["role"] != "act":
+        return
+    try:
+        text = subprocess.check_output(
+            ["pdftotext", "-layout", str(OUT / files[0]["path"]), "-"],
+            timeout=45, stderr=subprocess.DEVNULL,
+        ).decode("utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        text = ""
+    text = clean(text).casefold()
+    if len(text) < 80:
+        note(row, "Не вдалося автоматично перевірити повноту додатків до проєкту.")
+    elif re.search(r"\b(?:що|які|який|яка|яке) дода(?:ється|ються)\b|\bзгідно з додатком\b", text):
+        note(row, "У тексті є посилання на додатки. Їх окремі файли не аналізували.")
+
+
 def plan(r):
     docs = r.get("files", [])
-    for f in docs:
+    for position, f in enumerate(docs, 1):
+        f["position"] = position
         f["role"] = role(f)
     is_table = any(f["role"] == "table" for f in docs)
     roles = ["table", "act"] if is_table else ["act", "changes", "annex"]
@@ -272,15 +472,32 @@ def plan(r):
     for f in docs:
         f["selected"] = f["role"] in roles
     selected = [f for kind in roles for f in docs if f["role"] == kind]
+    for f in selected:
+        revision_info(f)
+    blocks = repeated_sets(selected)
+    if not blocks:
+        selected = latest_files(selected)
+    else:
+        # Явна редакція акта визначає цілий комплект до завантаження PDF.
+        winner, method = preferred_block(blocks)
+        if method in ("revision_label", "revision_date"):
+            for f in selected:
+                if f not in winner:
+                    f.update(selected=False, skip_reason="older_revision")
+            selected = [f for f in selected if f["selected"]]
+            r["version_selection"] = dict(method=method, positions=[f["position"] for f in winner])
     r["selected_labels"] = [f["label"] for f in selected]
+    if is_table:
+        extras = latest_files([f for f in docs if f["role"] in ("annex", "unknown")])
+        skipped = list(dict.fromkeys(f["label"] for f in extras))
+        if skipped:
+            note(r, "Окремо не аналізували такі файли — " + ", ".join(skipped) + ".")
     if not any(f["role"] == "act" for f in selected):
         document_issue(r, "Не ідентифіковано проєкт акта")
     elif any(not urlsplit(f["url"]).path.lower().endswith(".pdf") for f in selected):
         document_issue(r, "Серед вибраних документів є файл іншого формату")
     elif not is_table and any(f["role"] == "unknown" for f in docs):
         document_issue(r, "Невизначений тип вкладення")
-    elif not is_table and len(selected) == 1 and re.search("внесення змін", r["title"], re.I):
-        document_issue(r, "Немає таблиці або окремого тексту змін")
     return selected
 
 
@@ -410,7 +627,7 @@ def download(r, selected):
         try:
             path = folder / (f"{i:02}_" + re.sub(r"[^\w-]+", "_", f["label"])[:70] + ".pdf")
             for trial in range(2):
-                data = get(f["url"])
+                data = get(f["url"], f)
                 try:
                     if b"%PDF-" not in data[:1024] or b"%%EOF" not in data[-4096:]:
                         raise ValueError("Неповний PDF")
@@ -640,6 +857,8 @@ def valid_summary(value):
 
 
 def digest_summary(row):
+    if row.get("ambiguous"):
+        return "На сторінці МОЗ є кілька версій документа. Актуальну редакцію автоматично визначити не вдалося."
     if row.get("document_issue"):
         return "Автоматичний аналіз недоступний. Див. матеріали на сторінці МОЗ."
     return row.get("summary") or row.get("blocked") or "Резюме недоступне."
@@ -647,9 +866,9 @@ def digest_summary(row):
 
 def summary_note(row):
     if not row.get("note"):
-        return ""
-    basis = row.get("basis") if row.get("summary") else ""
-    return " ".join(part for part in (basis, row["note"]) if part)
+        return row.get("version_note", "")
+    basis = (row.get("basis") or "Аналіз частковий.") if row.get("summary") else ""
+    return " ".join(part for part in (basis, row["note"], row.get("version_note")) if part)
 
 
 def render(rows, start, end, today):
@@ -895,6 +1114,13 @@ def process(r, state, budget, live):
         r["blocked"] = "Ліміт запитів вичерпано або Gemini недоступна."
         return
     download(r, selected)
+    if any(f.get("error") or not f.get("pages") for f in selected):
+        r["blocked"] = "Неповний комплект PDF. Див. матеріали МОЗ."
+        return
+    selected = select_version(r, selected)
+    selected = unique_files(r, selected)
+    if r.get("blocked"):
+        return
     omitted = []
     for f in selected:
         if f.get("pages", 0) > FILE_LIMIT:
@@ -905,11 +1131,9 @@ def process(r, state, budget, live):
     if omitted:
         selected = [f for f in selected if f["selected"]]
         r["selected_labels"] = [f["label"] for f in selected]
-        r["note"] = "Через обсяг понад 50 сторінок пропущено " + ", ".join(omitted) + "."
-    # Помилка завантаження має пріоритет над обмеженням розміру окремого PDF.
-    if any(f.get("error") or not f.get("pages") for f in selected):
-        r["blocked"] = "Неповний комплект PDF. Див. матеріали МОЗ."
-        return
+        note(r, f"Через обсяг понад {FILE_LIMIT} сторінок пропущено " + ", ".join(omitted) + ".")
+    if not omitted:
+        check_act(r, selected)
     roles = {f["role"] for f in selected}
     if roles.isdisjoint({"act", "table"}):
         document_issue(r, "Для резюме бракує проєкту акта або порівняльної таблиці в межах ліміту.")
@@ -963,7 +1187,7 @@ def main():
     rows = catalog(start, end)
     projects = []
     for r in rows:
-        if r["kind"] != "project":
+        if r["kind"] not in ("project", "candidate"):
             continue
         uid = r["id"] = sha(r["url"])
         if mode == "send" and uid in ledger:
@@ -979,6 +1203,11 @@ def main():
         except Exception as ex:
             r["error"] = str(ex)
             r["blocked"] = "Не вдалося отримати картку МОЗ."
+        if r["kind"] == "candidate" and not r.get("error"):
+            if not any(role(f) == "act" for f in r.get("files", [])):
+                r["kind"] = "other"
+                continue
+            r["kind"] = "project"
         normalize(r)
         projects.append(r)
         if not r.get("blocked"):
@@ -1021,6 +1250,7 @@ def main():
                 blocked=r.get("blocked"),
                 document_issue=bool(r.get("document_issue")),
                 note=r.get("note"),
+                version_selection=r.get("version_selection"),
             )
             for r in projects
         ],
