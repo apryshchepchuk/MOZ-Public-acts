@@ -193,7 +193,7 @@ PROMPT = """Підготуй нейтральне юридичне резюме 
 
 Для кожної істотної зміни точно передай адресата, предмет, умови застосування, зміст права, обов’язку чи заборони та винятки. Збережи напрям дії норми, зокрема хто надає і хто отримує. Якщо норма стосується певного виду договору, назви його. Не поширюй її на інші договори або суб’єктів. Не перетворюй часткове обмеження на абсолютну заборону. Винятки наводь разом із правилом. Якщо зміст винятків визначено відсиланням до відсутньої норми, збережи точне відсилання без домислів. Слова «будь-який», «усі», «виключно», «завжди» вживай лише за прямої підстави в тексті.
 
-Для розрахунків поясни, як змінюються база, ставки, одиниці виміру та значення складових, від яких залежить результат. Збережи особливі правила для окремих категорій. Не наводь формул без пояснення. Зазначай перехідні правила й умови набрання чинності, лише якщо вони прямо передбачені. Не коментуй відсутність дати. Якщо суттєвий фрагмент неможливо прочитати, коротко вкажи межі доступної інформації.
+Збережи особливі правила для окремих категорій. Не наводь формул без пояснення. Зазначай перехідні правила й умови набрання чинності, лише якщо вони прямо передбачені. Не коментуй відсутність дати. Якщо суттєвий фрагмент неможливо прочитати, коротко вкажи межі доступної інформації.
 
 Зіставляй обидві колонки за змістом, навіть коли пункт перемістився до іншого рядка або продовжується на наступній сторінці. Якщо правило було в іншому підпункті, не називай його новим. Якщо попередню редакцію неможливо відтворити точно, опиши тільки запропоновану норму. Конкретизуй умови, якщо вони є в тексті. Не роби висновків про зміст відсутніх додатків.
 
@@ -613,6 +613,43 @@ def due(r, today):
     )
 
 
+def format_summary(value, *, html=False):
+    """Format common Gemini Markdown without passing through raw HTML."""
+    lines = []
+    for raw in value.splitlines():
+        line = raw.strip()
+        if not line or re.fullmatch(r"```(?:markdown|md)?|[-*_]{3,}", line, re.I):
+            continue
+        heading = bool(re.match(r"^#{1,6}\s+", line))
+        line = re.sub(r"^#{1,6}\s+|^>\s+", "", line)
+        line = re.sub(r"^[-*+]\s+", "• ", line)
+        line = re.sub(r"\[([^\]]+)\]\(https?://[^)]*\)", r"\1", line)
+        line = re.sub(r"`([^`]+)`", r"\1", line)
+        if html:
+            line = esc(line)
+        line = re.sub(
+            r"(?<!\w)(\*{2,3}|__)(\S(?:.*?\S)?)\1(?!\w)",
+            r"<strong>\2</strong>" if html else r"\2", line,
+        )
+        line = re.sub(
+            r"(?<!\w)([*_])(\S(?:.*?\S)?)\1(?!\w)",
+            r"<em>\2</em>" if html else r"\2", line,
+        )
+        if html:
+            if heading and not line.startswith("<strong>"):
+                line = "<strong>" + line + "</strong>"
+            line = '<p style="margin:0 0 6px">' + line + "</p>"
+        lines.append(line)
+    return ("" if html else "\n").join(lines)
+
+
+def summary_note(row):
+    if not row.get("note"):
+        return ""
+    basis = row.get("basis") if row.get("summary") else ""
+    return " ".join(part for part in (basis, row["note"]) if part)
+
+
 def render(rows, start, end, today):
     table = "border-collapse:collapse;width:100%;table-layout:fixed;font:13px/1.45 Arial,sans-serif;color:#24272a"
     cell = "padding:10px;border:1px solid #d9dee1;vertical-align:top;text-align:left;overflow-wrap:anywhere;word-wrap:break-word"
@@ -642,11 +679,7 @@ def render(rows, start, end, today):
         title = "<strong>" + esc(r["name"]) + "</strong>"
         summ = r.get("summary", "")
         summary = (
-            "".join(
-                '<p style="margin:0 0 10px">' + esc(p.strip()) + "</p>"
-                for p in summ.splitlines()
-                if p.strip()
-            )
+            format_summary(summ, html=True)
             if summ
             else '<span style="color:#626970">'
             + esc(r.get("blocked") or "Резюме недоступне. Див. матеріали МОЗ.")
@@ -672,14 +705,12 @@ def render(rows, start, end, today):
             sections.append("<br>".join(contacts))
         sections.append(link(r["url"], "Сторінка МОЗ"))
         info = "".join(
-            '<div style="margin:0 0 9px">' + part + "</div>" for part in sections
+            '<div style="margin:0 0 6px">' + part + "</div>" for part in sections
         )
-        extra = " ".join(
-            x for x in [r.get("basis") if summ else "", r.get("note")] if x
-        )
+        extra = summary_note(r)
         if extra:
             summary += (
-                '<div style="font-size:12px;color:#59636b;margin-top:8px">'
+                '<div style="font-size:12px;color:#59636b;margin-top:6px">'
                 + esc(extra)
                 + "</div>"
             )
@@ -776,7 +807,7 @@ def deliver(rows, state, left, right, persist, out, resend=False):
         msg["Message-ID"] = f'<consult-{batch}@{user.split("@")[-1]}>'
         msg.set_content(
             "\n\n".join(
-                f'{fmt(date.fromisoformat(r["date"]))} {r["title"]}\n{r["url"]}\n{r.get("summary") or r.get("blocked","")} {r.get("basis","")} {r.get("note","")}'
+                f'{fmt(date.fromisoformat(r["date"]))} {r["title"]}\n{r["url"]}\n{format_summary(r.get("summary") or r.get("blocked",""))} {summary_note(r)}'
                 for r in pending
             )
         )
