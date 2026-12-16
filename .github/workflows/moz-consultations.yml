@@ -14,11 +14,6 @@ on:
       date_to:
         description: 'До YYYY-MM-DD включно'
         type: string
-      scope:
-        description: 'all — усі проєкти МОЗ, pharma — за ключовими словами'
-        type: choice
-        options: [all, pharma]
-        default: all
       use_gemini:
         description: 'AI Summary за PDF'
         type: boolean
@@ -57,7 +52,6 @@ jobs:
           MODE: ${{ inputs.mode }}
           DATE_FROM: ${{ inputs.date_from }}
           DATE_TO: ${{ inputs.date_to }}
-          SCOPE: ${{ inputs.scope }}
           USE_GEMINI: ${{ inputs.use_gemini }}
           MAX_CALLS: ${{ inputs.max_calls }}
           MAX_PAGES: ${{ inputs.max_pages }}
